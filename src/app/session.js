@@ -6,7 +6,7 @@ import { Alert, Animated, Modal, Platform, ScrollView, StyleSheet, Text, TextInp
 import { DraggablePlayer, findDropTarget } from '../components/draggable-player';
 import { KeyboardSafeModal, KeyboardSafeView } from '../components/keyboard-safe-view';
 import { DuoTheme } from '../constants/theme';
-import { calculateSettlement } from '../lib/bettingEngine';
+import { calculateSettlement, createSeededRandom } from '../lib/bettingEngine';
 import { addPlayerToSession, addSideMatch, deleteSideMatch, addTeamToSession, deleteTeamFromSession, finishSession, finishSet, finishSideSet, startNewSet, startNewSideSet, subscribeToSession, togglePlayerSettled, undoFinishSession, undoSet, undoSideSet, updateMatchup, updatePlayerBet, updateSetBetAmount, updateSetNote, updateSetTeams, updateSetWinner, updateSidePlayerBet, updateSideSetBetAmount, updateSideSetNote, updateSideSetTeams, updateSideSetWinner } from '../lib/sessionApi';
 
 const formatMoney = (val) => {
@@ -18,6 +18,12 @@ const formatMoney = (val) => {
 const parseMoney = (str) => {
   if (!str) return 0;
   return parseInt(str.toString().replace(/\D/g, ''), 10) || 0;
+};
+
+const formatCompactK = (val) => {
+  const num = Math.round(Number(val) || 0);
+  if (num >= 1000 && num % 1000 === 0) return `${num / 1000}k`;
+  return `${formatMoney(num)}đ`;
 };
 
 const getEffectiveSideOpponents = (pid, playerBets = {}) => {
@@ -270,91 +276,108 @@ export default function SessionScreen() {
     return Object.keys(players).filter(pid => !playersInTeams.includes(pid));
   };
 
-  // ponytail: single source of truth calculateSettlement for accurate payout preview
-  const computePayoutWarning = (setData, isSide = false) => {
+  // ponytail: single source of truth calculateSettlement with potSeed for deterministic preview matching finishSet
+  const computePotPreview = (setData, isSide = false) => {
     if (!setData || setData.status !== 'playing') return null;
 
     const [lKey, rKey] = isSide ? ['teamA', 'teamB'] : normalizeMatchup(setData.matchup);
     const teamsMap = setData.teams || {
       teamA: setData.teamA || { slots: {} },
       teamB: setData.teamB || { slots: {} },
-      teamC: !isSide ? (setData.teamC || { slots: {} }) : undefined
+      teamC: !isSide ? (setData.teamC || { slots: {} }) : undefined,
     };
 
-    const lData = teamsMap[lKey] || { slots: {} };
-    const rData = teamsMap[rKey] || { slots: {} };
+    const collectTeamEntries = (tKey) => {
+      const entries = [];
+      Object.values(teamsMap[tKey]?.slots || {}).forEach(slot => {
+        if (Array.isArray(slot) && slot.length > 0) {
+          slot.forEach(pid => entries.push({ pid, slotSize: slot.length }));
+        }
+      });
+      return entries;
+    };
 
-    const leftPids = [];
-    Object.values(lData.slots || {}).forEach(slot => {
-      if (Array.isArray(slot)) leftPids.push(...slot);
-    });
-    const rightPids = [];
-    Object.values(rData.slots || {}).forEach(slot => {
-      if (Array.isArray(slot)) rightPids.push(...slot);
-    });
-
-    const nL = leftPids.length;
-    const nR = rightPids.length;
-    if (nL === 0 || nR === 0) return null;
+    const leftEntries = collectTeamEntries(lKey);
+    const rightEntries = collectTeamEntries(rKey);
+    if (leftEntries.length === 0 || rightEntries.length === 0) return null;
 
     const defaultBet = setData.betAmount || 5000;
-    const playerBets = setData.playerBets || {};
-
-    // Mô phỏng chính xác bằng calculateSettlement (deterministic cho preview)
-    const simLeft = calculateSettlement(teamsMap, setData.matchup, lKey, defaultBet, playerBets, () => 0).balanceChanges;
-    const simRight = calculateSettlement(teamsMap, setData.matchup, rKey, defaultBet, playerBets, () => 0).balanceChanges;
-
-    const leftPidSet = new Set(leftPids);
-    const rightPidSet = new Set(rightPids);
-
-    const getExpectedWin = (pid) => {
-      const raw = playerBets[pid];
-      let basePool = defaultBet;
-      if (raw !== undefined && raw !== null) {
-        if (typeof raw === 'object' && ('poolAmount' in raw || 'sideOpponents' in raw)) {
-          basePool = (raw.poolAmount !== undefined && raw.poolAmount !== null && raw.poolAmount !== '')
-            ? (Number(raw.poolAmount) || 0)
-            : defaultBet;
-        } else if (typeof raw === 'object') {
-          basePool = Number(raw.amount) || defaultBet;
-        } else {
-          basePool = Number(raw) || 0;
+    const rawBets = setData.playerBets || {};
+    const poolOnlyBets = {};
+    Object.entries(rawBets).forEach(([pid, val]) => {
+      if (val && typeof val === 'object' && ('poolAmount' in val || 'sideOpponents' in val)) {
+        if (val.poolAmount !== undefined && val.poolAmount !== null && val.poolAmount !== '') {
+          poolOnlyBets[pid] = Number(val.poolAmount) || 0;
         }
+      } else {
+        poolOnlyBets[pid] = val;
       }
-      const oppositeSet = leftPidSet.has(pid) ? rightPidSet : leftPidSet;
-      const sideTotal = Object.entries(getEffectiveSideOpponents(pid, playerBets))
-        .reduce((sum, [oppId, amt]) => (oppositeSet.has(oppId) ? sum + amt : sum), 0);
-      return basePool + sideTotal;
-    };
+    });
 
-    // Kiểm tra xem có người chơi nào nhận payout lệch khỏi mức cược không
-    const isLeftImbalanced = leftPids.some(pid => Math.abs((simLeft[pid] || 0) - getExpectedWin(pid)) >= 500);
-    const isRightImbalanced = rightPids.some(pid => Math.abs((simRight[pid] || 0) - getExpectedWin(pid)) >= 500);
+    const seededRandom = setData.potSeed != null ? createSeededRandom(setData.potSeed) : () => 0;
+    const settlement = calculateSettlement(
+      teamsMap,
+      isSide ? 'teamA_teamB' : setData.matchup,
+      lKey,
+      defaultBet,
+      poolOnlyBets,
+      seededRandom
+    );
+    const balanceChanges = settlement?.balanceChanges || {};
+    const pot = Number(settlement?.totalCollected) || 0;
+    if (pot <= 0) return null;
 
-    // Nếu cả 2 đội đều nhận đúng 100% tiền cược (đã cân tiền) -> Không cần hiện banner cảnh báo
-    if (!isLeftImbalanced && !isRightImbalanced) return null;
+    const allEntries = [...leftEntries, ...rightEntries];
+    const hasDeviation = allEntries.some(
+      ({ pid }) => Math.abs(balanceChanges[pid] || 0) !== defaultBet
+    );
+    if (!hasDeviation) return null;
 
-    const leftLabel = isSide ? 'Team A' : getTeamLabel(lKey);
-    const rightLabel = isSide ? 'Team B' : getTeamLabel(rKey);
-
-    const leftPayouts = leftPids.map(pid => ({
-      name: players[pid]?.name || pid,
-      win: Math.max(0, simLeft[pid] || 0)
-    }));
-
-    const rightPayouts = rightPids.map(pid => ({
-      name: players[pid]?.name || pid,
-      win: Math.max(0, simRight[pid] || 0)
-    }));
+    const playerShares = {};
+    // ponytail: group by (slotSize, poolBet) so random +1k remainder (7k vs 6k, 3k vs 2k) highlights without mislabeling explicit pool bets
+    [leftEntries, rightEntries].forEach(entries => {
+      const groupMins = {};
+      const keyed = entries.map(({ pid, slotSize }) => {
+        const amount = Math.abs(balanceChanges[pid] || 0);
+        const groupKey = `${slotSize}:${poolOnlyBets[pid] ?? ''}`;
+        if (groupMins[groupKey] === undefined || amount < groupMins[groupKey]) {
+          groupMins[groupKey] = amount;
+        }
+        return { pid, amount, groupKey };
+      });
+      keyed.forEach(({ pid, amount, groupKey }) => {
+        playerShares[pid] = {
+          amount,
+          isHigher: amount > groupMins[groupKey],
+        };
+      });
+    });
 
     return {
-      nL,
-      nR,
-      leftLabel,
-      rightLabel,
-      leftPayouts,
-      rightPayouts
+      pot,
+      defaultBet,
+      leftCount: leftEntries.length,
+      rightCount: rightEntries.length,
+      playerShares,
     };
+  };
+
+  const renderPotBar = (potPreview) => {
+    if (!potPreview) return null;
+    const metaLabel = potPreview.leftCount !== potPreview.rightCount
+      ? `${potPreview.leftCount} vs ${potPreview.rightCount}`
+      : 'Chia theo Pot';
+    return (
+      <View style={styles.potInfoBar}>
+        <View style={styles.potInfoLeft}>
+          <Ionicons name="cash-outline" size={15} color={DuoTheme.colors.primary} style={{ marginRight: 6 }} />
+          <Text style={styles.potInfoTitle}>Pot {formatCompactK(potPreview.pot)}</Text>
+        </View>
+        <View style={styles.potInfoMetaPill}>
+          <Text style={styles.potInfoMetaText}>{metaLabel}</Text>
+        </View>
+      </View>
+    );
   };
 
   const handleCreateSideMatch = async () => {
@@ -993,6 +1016,129 @@ export default function SessionScreen() {
     return { winner: lastWinner, count };
   };
 
+  const renderNoteCard = (setData, placeholder) => {
+    if (!setData || (!isHost && !setData.note?.trim())) return null;
+    return (
+      <View style={styles.noteCard}>
+        <Ionicons name="document-text-outline" size={16} color={DuoTheme.colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
+        {isHost ? (
+          <TextInput
+            style={styles.noteInput}
+            placeholder={placeholder}
+            placeholderTextColor={DuoTheme.colors.grayMuted}
+            value={setNoteInput}
+            onChangeText={handleSetNoteChange}
+            multiline
+          />
+        ) : (
+          <Text style={styles.noteReadonlyText}>{setData.note}</Text>
+        )}
+      </View>
+    );
+  };
+
+  // ponytail: một khối danh sách chờ dùng chung cho trận chính (isSide=false) và kèo phụ (isSide=true)
+  const renderWaitingSection = (isSide) => {
+    const setData = isSide ? latestSideSet : latestSet;
+    const waiting = isSide ? getWaitingPlayersForSide() : getWaitingPlayers();
+    const sub = isSide ? sideSubTarget : subTarget;
+    const pickerId = isSide ? sideTeamPickerPlayerId : teamPickerPlayerId;
+    const setPickerId = isSide ? setSideTeamPickerPlayerId : setTeamPickerPlayerId;
+    const teamKeys = isSide ? ['teamA', 'teamB'] : activeTeams;
+    const [l, r] = isSide ? [] : normalizeMatchup(latestSet?.matchup);
+    const isPlaying = setData?.status === 'playing';
+    const teamBtn = (tKey, onPress, prefix) => {
+      const isResting = !isSide && tKey !== l && tKey !== r;
+      const bg = isResting ? DuoTheme.colors.teamResting.primary : (DuoTheme.colors[tKey]?.primary || DuoTheme.colors.purple);
+      return (
+        <TouchableOpacity key={tKey} style={[styles.teamPickerBtn, { backgroundColor: bg }]} onPress={onPress}>
+          <Text style={styles.teamPickerBtnText}>{prefix}{getTeamLabel(tKey)}{isResting ? ' (Nghỉ)' : ''}</Text>
+        </TouchableOpacity>
+      );
+    };
+    const pickerRow = { flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 5 };
+
+    return (
+      <View
+        ref={(node) => registerDropZone('waiting', node)}
+        collapsable={false}
+        style={[
+          styles.waitingContainer,
+          draggingPlayer && draggingPlayer.fromTeam !== 'waiting' && styles.dropZoneActive,
+          hoveredDropZone === 'waiting' && styles.dropZoneHovered,
+        ]}
+        onLayout={(e) => { waitingYRef.current = e.nativeEvent.layout.y; }}
+      >
+        <Text style={styles.sectionTitle}>Danh sách chờ (Bấm chọn hoặc nhấn giữ để kéo):</Text>
+        {isHost && (
+          <View style={styles.addPlayerForm}>
+            <TextInput
+              style={styles.addPlayerInput}
+              placeholder="Nhập tên..."
+              value={newPlayerName}
+              onChangeText={setNewPlayerName}
+              onSubmitEditing={handleAddNewPlayer}
+              onFocus={() => {
+                addPlayerFocusedRef.current = true;
+                scrollWaitingIntoView();
+              }}
+              onBlur={() => {
+                addPlayerFocusedRef.current = false;
+              }}
+            />
+            <TouchableOpacity style={styles.addBtn} onPress={handleAddNewPlayer}><Text style={styles.addBtnText}>+</Text></TouchableOpacity>
+          </View>
+        )}
+        <View style={styles.chipsContainer}>
+          {waiting.map(pid => {
+            const isDragged = draggingPlayer?.pid === pid;
+            return (
+              <DraggablePlayer
+                key={pid}
+                disabled={!(isHost && isPlaying && !sub)}
+                onDragStart={(x, y) => handleDragStart(pid, players[pid]?.name || pid, 'waiting', x, y)}
+                onDragMove={handleDragMove}
+                onDragEnd={handleDragEnd}
+              >
+                <TouchableOpacity
+                  style={[
+                    styles.chip,
+                    pickerId === pid && styles.selectedChip,
+                    isDragged && styles.dragSourceHidden,
+                  ]}
+                  disabled={!isHost || !isPlaying || !!sub}
+                  onPress={() => onWaitingPlayerPress(pid)}
+                >
+                  <Text style={styles.chipText}>{players[pid]?.name}</Text>
+                </TouchableOpacity>
+              </DraggablePlayer>
+            );
+          })}
+          {waiting.length === 0 && <Text style={{ color: '#999' }}>Tất cả đã lên sân!</Text>}
+        </View>
+        {isHost && isPlaying && !sub && !pickerId && waiting.length > 0 && (
+          <View style={styles.teamPicker}>
+            <Text style={styles.teamPickerTitle}>Thêm tất cả ({waiting.length} người chờ) vào:</Text>
+            <View style={pickerRow}>
+              {teamKeys.map(tKey => teamBtn(tKey, () => handleAddToTeam(waiting, tKey), '+ '))}
+            </View>
+          </View>
+        )}
+        {pickerId && players[pickerId] && (
+          <View style={styles.teamPicker}>
+            <Text style={styles.teamPickerTitle}>Thêm {players[pickerId]?.name} vào:</Text>
+            <View style={pickerRow}>
+              {teamKeys.map(tKey => teamBtn(tKey, () => handleAddToTeam(pickerId, tKey), ''))}
+              <TouchableOpacity style={styles.teamPickerCancel} onPress={() => setPickerId(null)}>
+                <Text style={styles.teamPickerCancelText}>Hủy</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+      </View>
+    );
+  };
+
   return (
     <View style={styles.container}>
       <KeyboardSafeView style={styles.container} onKeyboardShow={handleKeyboardShow}>
@@ -1057,7 +1203,7 @@ export default function SessionScreen() {
       >
         {session.meta?.status === 'finished' && (
           <View style={styles.checkoutBanner}>
-            <Ionicons name="checkmark-done-circle" size={24} color="#34a853" style={{ marginRight: 8 }} />
+            <Ionicons name="checkmark-done-circle" size={24} color={DuoTheme.colors.green} style={{ marginRight: 8 }} />
             <View style={{ flex: 1 }}>
               <Text style={styles.checkoutTitle}>Buổi chơi đã kết thúc</Text>
               <Text style={styles.checkoutSub}>
@@ -1085,7 +1231,7 @@ export default function SessionScreen() {
               <Ionicons 
                 name={selectedMatchId === 'main' ? "trophy-outline" : "gift-outline"} 
                 size={18} 
-                color="#1a73e8" 
+                color={DuoTheme.colors.primary} 
                 style={{ marginRight: 8 }} 
               />
               <Text style={styles.dropdownButtonText} numberOfLines={1}>
@@ -1095,7 +1241,7 @@ export default function SessionScreen() {
                 }
               </Text>
             </View>
-            <Ionicons name="chevron-down" size={16} color="#666" />
+            <Ionicons name="chevron-down" size={16} color={DuoTheme.colors.grayText} />
           </TouchableOpacity>
         </View>
 
@@ -1124,7 +1270,7 @@ export default function SessionScreen() {
                   <Text style={styles.matchupSideText}>
                     {getTeamLabel(normalizeMatchup(latestSet.matchup)[0])}
                   </Text>
-                  <Ionicons name="caret-down" size={14} color="#1a73e8" />
+                  <Ionicons name="caret-down" size={14} color={DuoTheme.colors.primary} />
                 </TouchableOpacity>
                 
                 <Text style={styles.vsText}>vs</Text>
@@ -1136,11 +1282,11 @@ export default function SessionScreen() {
                   <Text style={styles.matchupSideText}>
                     {getTeamLabel(normalizeMatchup(latestSet.matchup)[1])}
                   </Text>
-                  <Ionicons name="caret-down" size={14} color="#1a73e8" />
+                  <Ionicons name="caret-down" size={14} color={DuoTheme.colors.primary} />
                 </TouchableOpacity>
                 
                 <TouchableOpacity style={styles.addTeamBtn} onPress={handleAddTeam}>
-                  <Ionicons name="add-circle" size={18} color="#1a73e8" />
+                  <Ionicons name="add-circle" size={18} color={DuoTheme.colors.primary} />
                 </TouchableOpacity>
               </View>
             ) : (
@@ -1151,73 +1297,23 @@ export default function SessionScreen() {
           </View>
         )}
 
-        {latestSet && (isHost || !!latestSet.note?.trim()) && (
-          <View style={styles.noteCard}>
-            <Ionicons name="document-text-outline" size={16} color={DuoTheme.colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
-            {isHost ? (
-              <TextInput
-                style={styles.noteInput}
-                placeholder="Ghi chú set đấu (VD: chấp 2 điểm, kèo nước)..."
-                placeholderTextColor={DuoTheme.colors.grayMuted}
-                value={setNoteInput}
-                onChangeText={handleSetNoteChange}
-                multiline
-              />
-            ) : (
-              <Text style={styles.noteReadonlyText}>{latestSet.note}</Text>
-            )}
-          </View>
-        )}
+        {renderNoteCard(latestSet, "Ghi chú set đấu (VD: chấp 2 điểm, kèo nước)...")}
 
         {(() => {
-          const warning = computePayoutWarning(latestSet, false);
-          if (!warning) return null;
-          return (
-            <View style={styles.warningCard}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
-                <Ionicons name="warning" size={18} color="#ea4335" style={{ marginRight: 6 }} />
-                <Text style={styles.warningTitle}>Lực lượng cược chưa cân ({warning.nL} vs {warning.nR})</Text>
-              </View>
-              <Text style={styles.warningText}>
-                {Math.abs(warning.nL - warning.nR) === 1
-                  ? `Đội ${warning.nL < warning.nR ? warning.leftLabel : warning.rightLabel} đang ít hơn 1 người. 1 người có thể cược ${formatMoney((latestSet?.betAmount || 5000) * 2)}đ để 2 đội cân tiền. Payout dự kiến nếu giữ nguyên:`
-                  : 'Tiền cược 2 bên đang chênh lệch. Payout dự kiến nếu thắng:'}
-              </Text>
-              <View style={styles.warningDetails}>
-                <View style={styles.warningCol}>
-                  <Text style={styles.warningColHeader}>{warning.leftLabel} thắng:</Text>
-                  {warning.leftPayouts.map((p, idx) => (
-                    <Text key={idx} style={styles.warningPayoutText}>• {p.name}: +{formatMoney(p.win)}đ</Text>
-                  ))}
-                </View>
-                <View style={styles.warningCol}>
-                  <Text style={styles.warningColHeader}>{warning.rightLabel} thắng:</Text>
-                  {warning.rightPayouts.map((p, idx) => (
-                    <Text key={idx} style={styles.warningPayoutText}>• {p.name}: +{formatMoney(p.win)}đ</Text>
-                  ))}
-                </View>
-              </View>
-            </View>
-          );
-        })()}
-
-        {latestSet ? (() => {
+          if (!latestSet) {
+            return <View style={styles.center}><Text>Chưa có set nào. Bấm {"'Bắt đầu'"} bên dưới!</Text></View>;
+          }
           const [lKey, rKey] = normalizeMatchup(latestSet?.matchup);
           const matched = [lKey, rKey].filter(t => activeTeams.includes(t));
           const playingTeams = matched.length >= 2 ? matched : activeTeams.slice(0, 2);
           const restingTeams = activeTeams.filter(t => !playingTeams.includes(t));
           const isMainPlaying = latestSet?.status === 'playing';
           const canDragMain = isHost && isMainPlaying && !subTarget;
-          const teamColors = {
-            teamA: '#e8f0fe',
-            teamB: '#fce8e6',
-            teamC: '#e6f4ea',
-            teamD: '#f3e8fd',
-            teamE: '#fff7e6',
-          };
+          const mainPotPreview = computePotPreview(latestSet, false);
 
           return (
             <>
+              {renderPotBar(mainPotPreview)}
               <View style={styles.teamsContainer}>
                 {playingTeams.map(tKey => {
                   const tData = latestSet?.teams?.[tKey] || latestSet?.[tKey] || { slots: {} };
@@ -1226,7 +1322,6 @@ export default function SessionScreen() {
                       key={tKey}
                       teamKey={tKey}
                       title={getTeamLabel(tKey)}
-                      color={teamColors[tKey] || '#f1f3f4'}
                       slots={tData?.slots || {}}
                       players={players}
                       isHost={isHost}
@@ -1236,6 +1331,8 @@ export default function SessionScreen() {
                       onRemovePlayer={(pid) => handleRemoveFromTeam(pid, tKey)}
                       playerBets={latestSet?.playerBets || {}}
                       onEditPlayerBet={onEditPlayerBet}
+                      potShares={mainPotPreview?.playerShares}
+                      defaultBet={mainPotPreview?.defaultBet}
                       isResting={false}
                       onDeleteTeam={handleDeleteTeam}
                       canDelete={false}
@@ -1278,128 +1375,9 @@ export default function SessionScreen() {
               })}
             </>
           );
-        })() : (
-          <View style={styles.center}><Text>Chưa có set nào. Bấm {"'Bắt đầu'"} bên dưới!</Text></View>
-        )}
+        })()}
 
-        <View
-          ref={(node) => registerDropZone('waiting', node)}
-          collapsable={false}
-          style={[
-            styles.waitingContainer,
-            draggingPlayer && draggingPlayer.fromTeam !== 'waiting' && styles.dropZoneActive,
-            hoveredDropZone === 'waiting' && styles.dropZoneHovered,
-          ]}
-          onLayout={(e) => { waitingYRef.current = e.nativeEvent.layout.y; }}
-        >
-          <Text style={styles.sectionTitle}>Danh sách chờ (Bấm chọn hoặc nhấn giữ để kéo):</Text>
-          {isHost && (
-            <View style={styles.addPlayerForm}>
-              <TextInput
-                style={styles.addPlayerInput}
-                placeholder="Nhập tên..."
-                value={newPlayerName}
-                onChangeText={setNewPlayerName}
-                onSubmitEditing={handleAddNewPlayer}
-                onFocus={() => {
-                  addPlayerFocusedRef.current = true;
-                  scrollWaitingIntoView();
-                }}
-                onBlur={() => {
-                  addPlayerFocusedRef.current = false;
-                }}
-              />
-              <TouchableOpacity style={styles.addBtn} onPress={handleAddNewPlayer}><Text style={styles.addBtnText}>+</Text></TouchableOpacity>
-            </View>
-          )}
-          <View style={styles.chipsContainer}>
-            {getWaitingPlayers().map(pid => {
-              const canDragWait = isHost && latestSet?.status === 'playing' && !subTarget;
-              const isDragged = draggingPlayer?.pid === pid;
-              return (
-                <DraggablePlayer
-                  key={pid}
-                  disabled={!canDragWait}
-                  onDragStart={(x, y) => handleDragStart(pid, players[pid]?.name || pid, 'waiting', x, y)}
-                  onDragMove={handleDragMove}
-                  onDragEnd={handleDragEnd}
-                >
-                  <TouchableOpacity
-                    style={[
-                      styles.chip,
-                      teamPickerPlayerId === pid && styles.selectedChip,
-                      isDragged && styles.dragSourceHidden,
-                    ]}
-                    disabled={!isHost || latestSet?.status !== 'playing' || !!subTarget}
-                    onPress={() => onWaitingPlayerPress(pid)}
-                  >
-                    <Text style={styles.chipText}>{players[pid]?.name}</Text>
-                  </TouchableOpacity>
-                </DraggablePlayer>
-              );
-            })}
-            {getWaitingPlayers().length === 0 && <Text style={{color:'#999'}}>Tất cả đã lên sân!</Text>}
-          </View>
-          {isHost && latestSet?.status === 'playing' && !subTarget && !teamPickerPlayerId && getWaitingPlayers().length > 0 && (
-            <View style={styles.teamPicker}>
-              <Text style={styles.teamPickerTitle}>Thêm tất cả ({getWaitingPlayers().length} người chờ) vào:</Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 5 }}>
-                {activeTeams.map(tKey => {
-                  const [l, r] = normalizeMatchup(latestSet?.matchup);
-                  const isResting = tKey !== l && tKey !== r;
-                  const btnColors = {
-                    teamA: '#1a73e8',
-                    teamB: '#ea4335',
-                    teamC: '#34a853',
-                  };
-                  const btnBg = isResting ? '#70757a' : (btnColors[tKey] || '#673ab7');
-                  return (
-                    <TouchableOpacity
-                      key={tKey}
-                      style={[styles.teamPickerBtn, { backgroundColor: btnBg }]}
-                      onPress={() => handleAddToTeam(getWaitingPlayers(), tKey)}
-                    >
-                      <Text style={styles.teamPickerBtnText}>
-                        + {getTeamLabel(tKey)}{isResting ? ' (Nghỉ)' : ''}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-            </View>
-          )}
-          {teamPickerPlayerId && players[teamPickerPlayerId] && (
-            <View style={styles.teamPicker}>
-              <Text style={styles.teamPickerTitle}>Thêm {players[teamPickerPlayerId]?.name} vào:</Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 5 }}>
-                {activeTeams.map(tKey => {
-                  const [l, r] = normalizeMatchup(latestSet?.matchup);
-                  const isResting = tKey !== l && tKey !== r;
-                  const btnColors = {
-                    teamA: '#1a73e8',
-                    teamB: '#ea4335',
-                    teamC: '#34a853',
-                  };
-                  const btnBg = isResting ? '#70757a' : (btnColors[tKey] || '#673ab7');
-                  return (
-                    <TouchableOpacity 
-                      key={tKey}
-                      style={[styles.teamPickerBtn, { backgroundColor: btnBg }]} 
-                      onPress={() => handleAddToTeam(teamPickerPlayerId, tKey)}
-                    >
-                      <Text style={styles.teamPickerBtnText}>
-                        {getTeamLabel(tKey)}{isResting ? ' (Nghỉ)' : ''}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-                <TouchableOpacity style={styles.teamPickerCancel} onPress={() => setTeamPickerPlayerId(null)}>
-                  <Text style={styles.teamPickerCancelText}>Hủy</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-        </View>
+        {renderWaitingSection(false)}
       </>
     )}
 
@@ -1424,211 +1402,56 @@ export default function SessionScreen() {
               </View>
             )}
 
-            {latestSideSet && (isHost || !!latestSideSet.note?.trim()) && (
-              <View style={styles.noteCard}>
-                <Ionicons name="document-text-outline" size={16} color={DuoTheme.colors.primary} style={{ marginRight: 8, marginTop: 2 }} />
-                {isHost ? (
-                  <TextInput
-                    style={styles.noteInput}
-                    placeholder="Ghi chú kèo phụ (VD: chấp 2 điểm, kèo nước)..."
-                    placeholderTextColor={DuoTheme.colors.grayMuted}
-                    value={setNoteInput}
-                    onChangeText={handleSetNoteChange}
-                    multiline
-                  />
-                ) : (
-                  <Text style={styles.noteReadonlyText}>{latestSideSet.note}</Text>
-                )}
-              </View>
-            )}
+            {renderNoteCard(latestSideSet, "Ghi chú kèo phụ (VD: chấp 2 điểm, kèo nước)...")}
 
             {(() => {
-              const warning = computePayoutWarning(latestSideSet, true);
-              if (!warning) return null;
+              if (!latestSideSet) {
+                return <View style={styles.center}><Text>Chưa có set kèo phụ nào. Bấm {"'Bắt đầu'"} bên dưới!</Text></View>;
+              }
+              const sidePotPreview = computePotPreview(latestSideSet, true);
               return (
-                <View style={styles.warningCard}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
-                    <Ionicons name="warning" size={18} color="#ea4335" style={{ marginRight: 6 }} />
-                    <Text style={styles.warningTitle}>Lực lượng cược chưa cân ({warning.nL} vs {warning.nR})</Text>
+                <>
+                  {renderPotBar(sidePotPreview)}
+                  <View style={styles.teamsContainer}>
+                    {['teamA', 'teamB'].map(tKey => {
+                      const tData = latestSideSet?.teams?.[tKey] || latestSideSet?.[tKey] || { slots: {} };
+                      const isSidePlaying = latestSideSet?.status === 'playing';
+                      const canDragSide = isHost && isSidePlaying && !sideSubTarget;
+
+                      return (
+                        <TeamColumn
+                          key={tKey}
+                          teamKey={tKey}
+                          title={tKey === 'teamA' ? 'Team A' : 'Team B'}
+                          slots={tData?.slots || {}}
+                          players={players}
+                          isHost={isHost}
+                          isPlaying={isSidePlaying}
+                          subTarget={sideSubTarget}
+                          onSelectSlot={(id) => handleSelectSlotForSub(tKey, id)}
+                          onRemovePlayer={(pid) => handleRemoveFromTeam(pid, tKey)}
+                          playerBets={latestSideSet?.playerBets || {}}
+                          onEditPlayerBet={onEditPlayerBet}
+                          potShares={sidePotPreview?.playerShares}
+                          defaultBet={sidePotPreview?.defaultBet}
+                          isResting={false}
+                          registerDropZone={registerDropZone}
+                          canDrag={canDragSide}
+                          draggingPid={draggingPlayer?.pid}
+                          isDropActive={Boolean(draggingPlayer && draggingPlayer.fromTeam !== tKey)}
+                          isDropHovered={hoveredDropZone === tKey}
+                          onPlayerDragStart={handleDragStart}
+                          onPlayerDragMove={handleDragMove}
+                          onPlayerDragEnd={handleDragEnd}
+                        />
+                      );
+                    })}
                   </View>
-                  <Text style={styles.warningText}>
-                    {Math.abs(warning.nL - warning.nR) === 1
-                      ? `Đội ${warning.nL < warning.nR ? warning.leftLabel : warning.rightLabel} đang ít hơn 1 người. 1 người có thể cược ${formatMoney((latestSideSet?.betAmount || 5000) * 2)}đ để 2 đội cân tiền. Payout dự kiến nếu giữ nguyên:`
-                      : 'Tiền cược 2 bên đang chênh lệch. Payout dự kiến nếu thắng:'}
-                  </Text>
-                  <View style={styles.warningDetails}>
-                    <View style={styles.warningCol}>
-                      <Text style={styles.warningColHeader}>{warning.leftLabel} thắng:</Text>
-                      {warning.leftPayouts.map((p, idx) => (
-                        <Text key={idx} style={styles.warningPayoutText}>• {p.name}: +{formatMoney(p.win)}đ</Text>
-                      ))}
-                    </View>
-                    <View style={styles.warningCol}>
-                      <Text style={styles.warningColHeader}>{warning.rightLabel} thắng:</Text>
-                      {warning.rightPayouts.map((p, idx) => (
-                        <Text key={idx} style={styles.warningPayoutText}>• {p.name}: +{formatMoney(p.win)}đ</Text>
-                      ))}
-                    </View>
-                  </View>
-                </View>
+                </>
               );
             })()}
 
-            {latestSideSet ? (
-              <View style={styles.teamsContainer}>
-                {['teamA', 'teamB'].map(tKey => {
-                  const tData = latestSideSet?.teams?.[tKey] || latestSideSet?.[tKey] || { slots: {} };
-                  const isSidePlaying = latestSideSet?.status === 'playing';
-                  const canDragSide = isHost && isSidePlaying && !sideSubTarget;
-                  const teamColors = {
-                    teamA: '#e8f0fe',
-                    teamB: '#fce8e6',
-                  };
-                  const color = teamColors[tKey] || '#f1f3f4';
-
-                  return (
-                    <TeamColumn
-                      key={tKey}
-                      teamKey={tKey}
-                      title={tKey === 'teamA' ? 'Team A' : 'Team B'}
-                      color={color}
-                      slots={tData?.slots || {}}
-                      players={players}
-                      isHost={isHost}
-                      isPlaying={isSidePlaying}
-                      subTarget={sideSubTarget}
-                      onSelectSlot={(id) => handleSelectSlotForSub(tKey, id)}
-                      onRemovePlayer={(pid) => handleRemoveFromTeam(pid, tKey)}
-                      playerBets={latestSideSet?.playerBets || {}}
-                      onEditPlayerBet={onEditPlayerBet}
-                      isResting={false}
-                      registerDropZone={registerDropZone}
-                      canDrag={canDragSide}
-                      draggingPid={draggingPlayer?.pid}
-                      isDropActive={Boolean(draggingPlayer && draggingPlayer.fromTeam !== tKey)}
-                      isDropHovered={hoveredDropZone === tKey}
-                      onPlayerDragStart={handleDragStart}
-                      onPlayerDragMove={handleDragMove}
-                      onPlayerDragEnd={handleDragEnd}
-                    />
-                  );
-                })}
-              </View>
-            ) : (
-              <View style={styles.center}><Text>Chưa có set kèo phụ nào. Bấm {"'Bắt đầu'"} bên dưới!</Text></View>
-            )}
-
-            <View
-              ref={(node) => registerDropZone('waiting', node)}
-              collapsable={false}
-              style={[
-                styles.waitingContainer,
-                draggingPlayer && draggingPlayer.fromTeam !== 'waiting' && styles.dropZoneActive,
-                hoveredDropZone === 'waiting' && styles.dropZoneHovered,
-              ]}
-              onLayout={(e) => { waitingYRef.current = e.nativeEvent.layout.y; }}
-            >
-              <Text style={styles.sectionTitle}>Danh sách chờ (Bấm chọn hoặc nhấn giữ để kéo):</Text>
-              {isHost && (
-                <View style={styles.addPlayerForm}>
-                  <TextInput
-                    style={styles.addPlayerInput}
-                    placeholder="Nhập tên..."
-                    value={newPlayerName}
-                    onChangeText={setNewPlayerName}
-                    onSubmitEditing={handleAddNewPlayer}
-                    onFocus={() => {
-                      addPlayerFocusedRef.current = true;
-                      scrollWaitingIntoView();
-                    }}
-                    onBlur={() => {
-                      addPlayerFocusedRef.current = false;
-                    }}
-                  />
-                  <TouchableOpacity style={styles.addBtn} onPress={handleAddNewPlayer}><Text style={styles.addBtnText}>+</Text></TouchableOpacity>
-                </View>
-              )}
-              <View style={styles.chipsContainer}>
-                {getWaitingPlayersForSide().map(pid => {
-                  const canDragWait = isHost && latestSideSet?.status === 'playing' && !sideSubTarget;
-                  const isDragged = draggingPlayer?.pid === pid;
-                  return (
-                    <DraggablePlayer
-                      key={pid}
-                      disabled={!canDragWait}
-                      onDragStart={(x, y) => handleDragStart(pid, players[pid]?.name || pid, 'waiting', x, y)}
-                      onDragMove={handleDragMove}
-                      onDragEnd={handleDragEnd}
-                    >
-                      <TouchableOpacity
-                        style={[
-                          styles.chip,
-                          sideTeamPickerPlayerId === pid && styles.selectedChip,
-                          isDragged && styles.dragSourceHidden,
-                        ]}
-                        disabled={!isHost || latestSideSet?.status !== 'playing' || !!sideSubTarget}
-                        onPress={() => onWaitingPlayerPress(pid)}
-                      >
-                        <Text style={styles.chipText}>{players[pid]?.name}</Text>
-                      </TouchableOpacity>
-                    </DraggablePlayer>
-                  );
-                })}
-                {getWaitingPlayersForSide().length === 0 && <Text style={{color:'#999'}}>Tất cả đã lên sân!</Text>}
-              </View>
-              {isHost && latestSideSet?.status === 'playing' && !sideSubTarget && !sideTeamPickerPlayerId && getWaitingPlayersForSide().length > 0 && (
-                <View style={styles.teamPicker}>
-                  <Text style={styles.teamPickerTitle}>Thêm tất cả ({getWaitingPlayersForSide().length} người chờ) vào:</Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 5 }}>
-                    {['teamA', 'teamB'].map(tKey => {
-                      const btnColors = {
-                        teamA: '#1a73e8',
-                        teamB: '#ea4335',
-                      };
-                      return (
-                        <TouchableOpacity
-                          key={tKey}
-                          style={[styles.teamPickerBtn, { backgroundColor: btnColors[tKey] }]}
-                          onPress={() => handleAddToTeam(getWaitingPlayersForSide(), tKey)}
-                        >
-                          <Text style={styles.teamPickerBtnText}>
-                            + {tKey === 'teamA' ? 'Team A' : 'Team B'}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                </View>
-              )}
-              {sideTeamPickerPlayerId && players[sideTeamPickerPlayerId] && (
-                <View style={styles.teamPicker}>
-                  <Text style={styles.teamPickerTitle}>Thêm {players[sideTeamPickerPlayerId]?.name} vào:</Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 5 }}>
-                    {['teamA', 'teamB'].map(tKey => {
-                      const btnColors = {
-                        teamA: '#1a73e8',
-                        teamB: '#ea4335',
-                      };
-                      const btnBg = btnColors[tKey];
-                      return (
-                        <TouchableOpacity 
-                          key={tKey}
-                          style={[styles.teamPickerBtn, { backgroundColor: btnBg }]} 
-                          onPress={() => handleAddToTeam(sideTeamPickerPlayerId, tKey)}
-                        >
-                          <Text style={styles.teamPickerBtnText}>
-                            {tKey === 'teamA' ? 'Team A' : 'Team B'}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                    <TouchableOpacity style={styles.teamPickerCancel} onPress={() => setSideTeamPickerPlayerId(null)}>
-                      <Text style={styles.teamPickerCancelText}>Hủy</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              )}
-            </View>
+            {renderWaitingSection(true)}
 
           </>
         )}
@@ -1686,72 +1509,43 @@ export default function SessionScreen() {
             }
 
             return mergedList.map(item => {
-              if (item.type === 'main_set') {
-                const s = item.data;
-                const setId = item.id;
-                const [l, r] = normalizeMatchup(s.matchup);
-                const hasCustomBets = s.playerBets && Object.keys(s.playerBets).length > 0;
-                return (
-                  <TouchableOpacity 
-                    key={setId} 
-                    style={styles.historyItem} 
-                    onPress={() => {
-                      setHistoryNoteDraft(s.note || '');
-                      setHistoryModalData({ type: 'main_set', setId, setData: s });
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                      <Ionicons name="bookmark-outline" size={14} color="#1a73e8" style={{ marginRight: 6 }} />
-                      <Text style={styles.historyText}>Set {setId.replace('set_', '')}: {getTeamLabel(s.winner)} thắng</Text>
-                      {s.isEdited && (
-                        <View style={{ backgroundColor: '#fff3e0', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, marginLeft: 6, borderWidth: 1, borderColor: '#ff9800' }}>
-                          <Text style={{ fontSize: 10, color: '#e65100', fontWeight: 'bold' }}>Đã sửa</Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.historySub}>
-                      Cược: {parseInt(s.betAmount || 5000).toLocaleString('vi-VN')}đ | Trận: {getTeamLabel(l)} vs {getTeamLabel(r)}{hasCustomBets ? ' (Có cược riêng)' : ''}
-                    </Text>
-                    {!!s.note?.trim() && (
-                      <Text style={styles.historyNotePreview} numberOfLines={2}>
-                        Ghi chú: {s.note.trim()}
-                      </Text>
+              const s = item.data;
+              const setId = item.id;
+              const isSide = item.type === 'side_set';
+              const [l, r] = isSide ? ['teamA', 'teamB'] : normalizeMatchup(s.matchup);
+              const accent = isSide ? DuoTheme.colors.green : DuoTheme.colors.primary;
+              const title = isSide
+                ? `${item.matchName} - Set ${item.localSetNumber}`
+                : `Set ${setId.replace('set_', '')}`;
+              const hasCustomBets = s.playerBets && Object.keys(s.playerBets).length > 0;
+              return (
+                <TouchableOpacity
+                  key={setId}
+                  style={[styles.historyItem, isSide && { borderLeftColor: DuoTheme.colors.green }]}
+                  onPress={() => {
+                    setHistoryNoteDraft(s.note || '');
+                    setHistoryModalData({ type: item.type, setId, setData: s });
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <Ionicons name={isSide ? 'bookmark' : 'bookmark-outline'} size={14} color={accent} style={{ marginRight: 6 }} />
+                    <Text style={styles.historyText}>{title}: {getTeamLabel(s.winner)} thắng</Text>
+                    {s.isEdited && (
+                      <View style={{ backgroundColor: DuoTheme.colors.yellowLight, paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, marginLeft: 6, borderWidth: 1, borderColor: DuoTheme.colors.yellow }}>
+                        <Text style={{ fontSize: 10, color: DuoTheme.colors.yellowDark, fontWeight: 'bold' }}>Đã sửa</Text>
+                      </View>
                     )}
-                  </TouchableOpacity>
-                );
-              } else {
-                const s = item.data;
-                const setId = item.id;
-                const hasCustomBets = s.playerBets && Object.keys(s.playerBets).length > 0;
-                return (
-                  <TouchableOpacity 
-                    key={setId} 
-                    style={[styles.historyItem, { borderLeftColor: '#34a853' }]} 
-                    onPress={() => {
-                      setHistoryNoteDraft(s.note || '');
-                      setHistoryModalData({ type: 'side_set', setId, setData: s });
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                      <Ionicons name="bookmark" size={14} color="#34a853" style={{ marginRight: 6 }} />
-                      <Text style={styles.historyText}>{item.matchName} - Set {item.localSetNumber}: {s.winner === 'teamA' ? 'Team A' : 'Team B'} thắng</Text>
-                      {s.isEdited && (
-                        <View style={{ backgroundColor: '#fff3e0', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, marginLeft: 6, borderWidth: 1, borderColor: '#ff9800' }}>
-                          <Text style={{ fontSize: 10, color: '#e65100', fontWeight: 'bold' }}>Đã sửa</Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.historySub}>
-                      Cược: {parseInt(s.betAmount || 5000).toLocaleString('vi-VN')}đ | Trận: Team A vs Team B{hasCustomBets ? ' (Có cược riêng)' : ''}
+                  </View>
+                  <Text style={styles.historySub}>
+                    Cược: {parseInt(s.betAmount || 5000).toLocaleString('vi-VN')}đ | Trận: {getTeamLabel(l)} vs {getTeamLabel(r)}{hasCustomBets ? ' (Có cược riêng)' : ''}
+                  </Text>
+                  {!!s.note?.trim() && (
+                    <Text style={styles.historyNotePreview} numberOfLines={2}>
+                      Ghi chú: {s.note.trim()}
                     </Text>
-                    {!!s.note?.trim() && (
-                      <Text style={styles.historyNotePreview} numberOfLines={2}>
-                        Ghi chú: {s.note.trim()}
-                      </Text>
-                    )}
-                  </TouchableOpacity>
-                );
-              }
+                  )}
+                </TouchableOpacity>
+              );
             });
           })()}
         </View>
@@ -1845,6 +1639,7 @@ export default function SessionScreen() {
                     fontWeight: '800', 
                     fontSize: 15,
                     marginRight: 10,
+                    fontVariant: ['tabular-nums'],
                     textDecorationLine: isSettled ? 'line-through' : 'none'
                   }}>
                     {balance > 0 ? '+' : ''}{formatMoney(balance)}đ
@@ -1899,14 +1694,14 @@ export default function SessionScreen() {
                     <Ionicons 
                       name="trophy-outline" 
                       size={18} 
-                      color={selectedMatchId === 'main' ? "#1a73e8" : "#666"} 
+                      color={selectedMatchId === 'main' ? DuoTheme.colors.primary : DuoTheme.colors.grayText} 
                       style={{ marginRight: 8 }} 
                     />
                     <Text style={[styles.dropdownItemText, selectedMatchId === 'main' && styles.dropdownItemTextActive]}>
                       Trận đấu chính
                     </Text>
                   </View>
-                  {selectedMatchId === 'main' && <Ionicons name="checkmark-circle" size={18} color="#1a73e8" />}
+                  {selectedMatchId === 'main' && <Ionicons name="checkmark-circle" size={18} color={DuoTheme.colors.primary} />}
                 </TouchableOpacity>
 
                 {/* Danh sách kèo phụ */}
@@ -1931,18 +1726,18 @@ export default function SessionScreen() {
                         <Ionicons 
                           name="gift-outline" 
                           size={18} 
-                          color={isSelected ? "#1a73e8" : "#666"} 
+                          color={isSelected ? DuoTheme.colors.primary : DuoTheme.colors.grayText} 
                           style={{ marginRight: 8 }} 
                         />
                         <View style={{ flex: 1, marginRight: 8 }}>
                           <Text style={[styles.dropdownItemText, isSelected && styles.dropdownItemTextActive]} numberOfLines={1}>
                             {sm.name}
                           </Text>
-                          <Text style={{ fontSize: 11, color: '#666' }}>
+                          <Text style={{ fontSize: 11, color: DuoTheme.colors.grayText }}>
                             Cược: {parseInt(sm.betAmount || 5000).toLocaleString('vi-VN')}đ
                           </Text>
                         </View>
-                        {isSelected && <Ionicons name="checkmark-circle" size={18} color="#1a73e8" style={{ marginRight: 8 }} />}
+                        {isSelected && <Ionicons name="checkmark-circle" size={18} color={DuoTheme.colors.primary} style={{ marginRight: 8 }} />}
                       </TouchableOpacity>
 
                       {isHost && session.meta?.status !== 'finished' && (
@@ -1961,7 +1756,7 @@ export default function SessionScreen() {
                             ]);
                           }}
                         >
-                          <Ionicons name="trash-outline" size={18} color="#d93025" />
+                          <Ionicons name="trash-outline" size={18} color={DuoTheme.colors.red} />
                         </TouchableOpacity>
                       )}
                     </View>
@@ -1983,7 +1778,7 @@ export default function SessionScreen() {
               )}
 
               <TouchableOpacity 
-                style={[styles.modalCloseBtn, { backgroundColor: '#666', marginTop: 10 }]} 
+                style={[styles.modalCloseBtn, { backgroundColor: DuoTheme.colors.grayText, marginTop: 10 }]} 
                 onPress={() => setMatchSelectionModalVisible(false)}
               >
                 <Text style={styles.modalCloseText}>Hủy</Text>
@@ -2017,12 +1812,12 @@ export default function SessionScreen() {
                          <View style={{ flex: 1 }}>
                            <Text style={styles.ledgerText}>{item.title} ({item.roleInSet})</Text>
                            {betSummary !== '' && (
-                             <Text style={{ fontSize: 11, color: '#ff9800' }}>
+                             <Text style={{ fontSize: 11, color: DuoTheme.colors.orangeDark }}>
                                Cược riêng: {betSummary}
                              </Text>
                            )}
                          </View>
-                         <Text style={[styles.ledgerAmount, { color: chg > 0 ? 'green' : chg < 0 ? 'red' : 'black' }]}>
+                         <Text style={[styles.ledgerAmount, { color: chg > 0 ? DuoTheme.colors.green : chg < 0 ? DuoTheme.colors.red : DuoTheme.colors.grayDark }]}>
                            {chg > 0 ? '+' : ''}{chg.toLocaleString('vi-VN')}đ
                          </Text>
                        </View>
@@ -2077,14 +1872,14 @@ export default function SessionScreen() {
                           <Text style={[styles.dropdownItemText, isSelected && styles.dropdownItemTextActive]}>
                             {getTeamLabel(t)}
                           </Text>
-                          {isSelected && <Ionicons name="checkmark-circle" size={18} color="#1a73e8" />}
+                          {isSelected && <Ionicons name="checkmark-circle" size={18} color={DuoTheme.colors.primary} />}
                         </TouchableOpacity>
                       );
                     })}
                 </View>
                 
                 <TouchableOpacity 
-                  style={[styles.modalCloseBtn, { backgroundColor: '#666', marginTop: 15 }]} 
+                  style={[styles.modalCloseBtn, { backgroundColor: DuoTheme.colors.grayText, marginTop: 15 }]} 
                   onPress={() => setMatchupDropdownData(null)}
                 >
                   <Text style={styles.modalCloseText}>Hủy</Text>
@@ -2098,13 +1893,13 @@ export default function SessionScreen() {
         <View style={styles.footer}>
           {session.meta?.status === 'finished' ? (
             <TouchableOpacity 
-              style={[styles.actionBtn, { backgroundColor: '#f9ab00', flex: 1, paddingVertical: 12 }]} 
+              style={[styles.actionBtn, styles.actionBtnYellow, { flex: 1, paddingVertical: 12 }]} 
               onPress={async () => {
                 await undoFinishSession(pin);
                 showAlert("Thành công", "Đã khôi phục lại buổi chơi!");
               }}
             >
-              <Text style={styles.btnText}>Hoàn tác kết thúc buổi chơi</Text>
+              <Text style={styles.btnTextYellow}>Hoàn tác kết thúc buổi chơi</Text>
             </TouchableOpacity>
           ) : activeTab === 'main' ? (
             <>
@@ -2115,10 +1910,10 @@ export default function SessionScreen() {
                   value={formatMoney(betAmount)} 
                   onChangeText={handleBetAmountChange} 
                 />
-                <Text style={{color:'#666'}}>đ</Text>
+                <Text style={{color: DuoTheme.colors.grayDark, fontWeight: '700'}}>đ</Text>
               </View>
               {!latestSet ? (
-                <TouchableOpacity style={[styles.actionBtn, {backgroundColor: '#1a73e8'}]} onPress={handleStartSet}>
+                <TouchableOpacity style={[styles.actionBtn, styles.actionBtnGreen]} onPress={handleStartSet}>
                   <Text style={styles.btnText}>Bắt đầu</Text>
                 </TouchableOpacity>
               ) : latestSet?.status === 'playing' ? (
@@ -2146,7 +1941,7 @@ export default function SessionScreen() {
               ) : (
                 <>
                   <TouchableOpacity style={[styles.actionBtn, styles.actionBtnGreen]} onPress={handleStartSet}><Text style={styles.btnText}>Set tiếp</Text></TouchableOpacity>
-                  <TouchableOpacity style={[styles.actionBtn, styles.actionBtnYellow]} onPress={() => undoSet(pin, latestSetId)}><Text style={styles.btnText}>Hoàn tác</Text></TouchableOpacity>
+                  <TouchableOpacity style={[styles.actionBtn, styles.actionBtnYellow]} onPress={() => undoSet(pin, latestSetId)}><Text style={styles.btnTextYellow}>Hoàn tác</Text></TouchableOpacity>
                 </>
               )}
             </>
@@ -2177,7 +1972,7 @@ export default function SessionScreen() {
               ) : (
                 <>
                   <TouchableOpacity style={[styles.actionBtn, styles.actionBtnGreen]} onPress={handleStartSideSet}><Text style={styles.btnText}>Set tiếp</Text></TouchableOpacity>
-                  <TouchableOpacity style={[styles.actionBtn, styles.actionBtnYellow]} onPress={() => undoSideSet(pin, latestSideSetId)}><Text style={styles.btnText}>Hoàn tác</Text></TouchableOpacity>
+                  <TouchableOpacity style={[styles.actionBtn, styles.actionBtnYellow]} onPress={() => undoSideSet(pin, latestSideSetId)}><Text style={styles.btnTextYellow}>Hoàn tác</Text></TouchableOpacity>
                 </>
               )}
             </>
@@ -2226,7 +2021,7 @@ export default function SessionScreen() {
                     autoFocus
                   />
 
-                  <Text style={{ fontWeight: 'bold', fontSize: 13, marginBottom: 8, color: '#333' }}>
+                  <Text style={{ fontWeight: 'bold', fontSize: 13, marginBottom: 8, color: DuoTheme.colors.grayDark }}>
                     Phương thức chia tiền sân:
                   </Text>
 
@@ -2246,14 +2041,14 @@ export default function SessionScreen() {
                             paddingHorizontal: 4,
                             borderRadius: 8,
                             borderWidth: 1,
-                            borderColor: active ? '#1a73e8' : '#ccc',
-                            backgroundColor: active ? '#e8f0fe' : '#fff',
+                            borderColor: active ? DuoTheme.colors.primary : DuoTheme.colors.borderDark,
+                            backgroundColor: active ? DuoTheme.colors.primaryLight : '#fff',
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
                           onPress={() => setCourtFeeSplitMethod(opt.id)}
                         >
-                          <Text style={{ fontSize: 12, color: active ? '#1a73e8' : '#666', fontWeight: 'bold', textAlign: 'center' }}>
+                          <Text style={{ fontSize: 12, color: active ? DuoTheme.colors.primary : DuoTheme.colors.grayText, fontWeight: 'bold', textAlign: 'center' }}>
                             {opt.label}
                           </Text>
                         </TouchableOpacity>
@@ -2263,7 +2058,7 @@ export default function SessionScreen() {
 
                   {courtFeeSplitMethod === 'custom' && (
                     <View style={{ marginBottom: 14 }}>
-                      <Text style={{ fontWeight: 'bold', fontSize: 13, marginBottom: 6, color: '#333' }}>
+                      <Text style={{ fontWeight: 'bold', fontSize: 13, marginBottom: 6, color: DuoTheme.colors.grayDark }}>
                         Mức thu mỗi người (đ):
                       </Text>
                       <TextInput
@@ -2275,7 +2070,7 @@ export default function SessionScreen() {
                       />
                       {roundSuggestions.length > 0 && (
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                          <Text style={{ fontSize: 12, color: '#64748B' }}>Gợi ý làm tròn:</Text>
+                          <Text style={{ fontSize: 12, color: DuoTheme.colors.grayText }}>Gợi ý làm tròn:</Text>
                           {roundSuggestions.map(amt => {
                             const selected = perPlayerVal === amt;
                             return (
@@ -2301,7 +2096,7 @@ export default function SessionScreen() {
                         Thu: <Text style={{ fontWeight: '800' }}>{formatMoney(previewShare)}đ</Text> × {playerCount} người = <Text style={{ fontWeight: '800' }}>{formatMoney(previewCollected)}đ</Text>
                       </Text>
                       {rawCourtFee > 0 && (
-                        <Text style={[styles.previewDeltaText, { color: previewDelta >= 0 ? '#137333' : '#d93025' }]}>
+                        <Text style={[styles.previewDeltaText, { color: previewDelta >= 0 ? DuoTheme.colors.greenDark : DuoTheme.colors.red }]}>
                           {previewDelta >= 0
                             ? `Tiền thừa quỹ: +${formatMoney(previewDelta)}đ`
                             : `Còn thiếu so với tiền sân: -${formatMoney(Math.abs(previewDelta))}đ`}
@@ -2313,13 +2108,13 @@ export default function SessionScreen() {
 
                 <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
                   <TouchableOpacity
-                    style={[styles.actionBtn, { backgroundColor: '#666' }]}
+                    style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.grayText }]}
                     onPress={() => setFinishModalVisible(false)}
                   >
                     <Text style={styles.btnText}>Hủy</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={[styles.actionBtn, { backgroundColor: '#34a853' }]}
+                    style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.green }]}
                     onPress={async () => {
                       const fee = parseMoney(courtFeeInput);
                       const perPlayer = parseMoney(customPerPlayerFeeInput);
@@ -2386,13 +2181,13 @@ export default function SessionScreen() {
 
               <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
                 <TouchableOpacity
-                  style={[styles.actionBtn, { backgroundColor: '#666' }]}
+                  style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.grayText }]}
                   onPress={() => setAddSideMatchModalVisible(false)}
                 >
                   <Text style={styles.btnText}>Hủy</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={[styles.actionBtn, { backgroundColor: '#1a73e8' }]}
+                  style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.primary }]}
                   onPress={handleCreateSideMatch}
                 >
                   <Text style={styles.btnText}>Tạo kèo</Text>
@@ -2470,7 +2265,7 @@ export default function SessionScreen() {
                             <Ionicons
                               name={isChecked ? 'checkbox' : 'square-outline'}
                               size={20}
-                              color={isChecked ? '#1a73e8' : '#64748B'}
+                              color={isChecked ? DuoTheme.colors.primary : DuoTheme.colors.grayText}
                               style={{ marginRight: 8 }}
                             />
                             <Text style={{ fontSize: 13.5, fontWeight: isChecked ? '700' : '500', color: '#1E293B', flexShrink: 1 }}>
@@ -2515,14 +2310,14 @@ export default function SessionScreen() {
 
                 <View style={{ marginTop: 10 }}>
                   <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <TouchableOpacity style={[styles.actionBtn, { backgroundColor: '#ea4335' }]} onPress={handleClearPlayerBet}>
+                    <TouchableOpacity style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.red }]} onPress={handleClearPlayerBet}>
                       <Text style={styles.btnText}>Xóa tất cả</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity style={[styles.actionBtn, { backgroundColor: '#34a853' }]} onPress={handleSavePlayerBet}>
+                    <TouchableOpacity style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.green }]} onPress={handleSavePlayerBet}>
                       <Text style={styles.btnText}>Lưu</Text>
                     </TouchableOpacity>
                   </View>
-                  <TouchableOpacity style={[styles.modalCloseBtn, { backgroundColor: '#666', marginTop: 10 }]} onPress={() => setCustomBetModalData(null)}>
+                  <TouchableOpacity style={[styles.modalCloseBtn, { backgroundColor: DuoTheme.colors.grayText, marginTop: 10 }]} onPress={() => setCustomBetModalData(null)}>
                     <Text style={styles.modalCloseText}>Đóng</Text>
                   </TouchableOpacity>
                 </View>
@@ -2571,9 +2366,9 @@ export default function SessionScreen() {
                       return (
                         <View key={tKey} style={[
                           styles.modalTeamCol,
-                          isWinner && { backgroundColor: '#e6f4ea', borderColor: '#34a853' }
+                          isWinner && { backgroundColor: DuoTheme.colors.greenLight, borderColor: DuoTheme.colors.green }
                         ]}>
-                          <Text style={[styles.modalTeamTitle, isWinner && { color: '#137333' }]}>
+                          <Text style={[styles.modalTeamTitle, isWinner && { color: DuoTheme.colors.greenDark }]}>
                             {getTeamLabel(tKey)}
                           </Text>
                           {Object.entries(tData.slots || {}).map(([slotId, pids]) => (
@@ -2645,7 +2440,7 @@ export default function SessionScreen() {
                   return (
                     <View style={{ flexDirection: 'row', gap: 10, marginTop: 15, marginBottom: 4 }}>
                       <TouchableOpacity
-                        style={[styles.actionBtn, { backgroundColor: '#1a73e8', flex: 1 }]}
+                        style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.primary, flex: 1 }]}
                         onPress={() => {
                           showAlert("Xác nhận đổi kết quả", `Đổi kết quả Set này thành ${targetWinnerName} thắng?`, [
                             { text: "Hủy" },
@@ -2718,6 +2513,8 @@ const TeamColumn = ({
   onRemovePlayer,
   playerBets,
   onEditPlayerBet,
+  potShares,
+  defaultBet,
   isResting,
   onDeleteTeam,
   canDelete,
@@ -2775,6 +2572,7 @@ const TeamColumn = ({
           >
             {pids.map(pid => {
               const betSummary = formatPlayerBetSummary(pid, playerBets, players);
+              const share = !isResting && isPlaying ? potShares?.[pid] : null;
               const playerName = players[pid]?.name || pid;
               const isDragged = draggingPid === pid;
               return (
@@ -2797,10 +2595,39 @@ const TeamColumn = ({
                       </View>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.playerBadgeText} numberOfLines={2}>{playerName}</Text>
-                        {betSummary !== '' && (
-                          <Text style={styles.customBetText} numberOfLines={2}>
-                            {betSummary}
-                          </Text>
+                        {(share || betSummary !== '') && (
+                          <View style={styles.playerMetaRow}>
+                            {share && (
+                              <View
+                                style={[
+                                  styles.playerSharePill,
+                                  share.isHigher
+                                    ? styles.playerSharePillHigher
+                                    : share.amount !== defaultBet
+                                      ? styles.playerSharePillChanged
+                                      : styles.playerSharePillBase,
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.playerShareText,
+                                    share.isHigher
+                                      ? styles.playerShareTextHigher
+                                      : share.amount !== defaultBet
+                                        ? styles.playerShareTextChanged
+                                        : styles.playerShareTextBase,
+                                  ]}
+                                >
+                                  {formatCompactK(share.amount)}
+                                </Text>
+                              </View>
+                            )}
+                            {betSummary !== '' && (
+                              <Text style={styles.customBetText} numberOfLines={2}>
+                                {betSummary}
+                              </Text>
+                            )}
+                          </View>
                         )}
                       </View>
                     </TouchableOpacity>
@@ -2946,6 +2773,7 @@ const styles = StyleSheet.create({
     color: DuoTheme.colors.greenDark,
     fontSize: 12,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   streakBadge: {
     flexDirection: 'row',
@@ -3027,7 +2855,40 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   playerBadgeText: { fontSize: 13, color: DuoTheme.colors.grayDark, fontWeight: '600', flexShrink: 1 },
-  customBetText: { fontSize: 11, color: DuoTheme.colors.orangeDark, fontWeight: '700', marginTop: 2 },
+  playerMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 3,
+  },
+  playerSharePill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  playerSharePillBase: {
+    backgroundColor: '#F1F5F9',
+    borderColor: '#CBD5E1',
+  },
+  playerSharePillChanged: {
+    backgroundColor: DuoTheme.colors.primaryLight,
+    borderColor: '#BFDBFE',
+  },
+  playerSharePillHigher: {
+    backgroundColor: DuoTheme.colors.yellowLight,
+    borderColor: '#F59E0B',
+  },
+  playerShareText: {
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  playerShareTextBase: { color: '#475569' },
+  playerShareTextChanged: { color: DuoTheme.colors.primaryDark },
+  playerShareTextHigher: { color: DuoTheme.colors.yellowDark },
+  customBetText: { fontSize: 11, color: DuoTheme.colors.orangeDark, fontWeight: '700' },
   removePlayerBtn: { padding: 2, marginLeft: 4 },
 
   /* Waiting Container */
@@ -3223,6 +3084,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     textAlign: 'center',
     color: DuoTheme.colors.grayDark,
+    fontVariant: ['tabular-nums'],
   },
   actionBtn: {
     flex: 1,
@@ -3242,14 +3104,15 @@ const styles = StyleSheet.create({
     backgroundColor: DuoTheme.colors.green,
   },
   actionBtnYellow: {
-    backgroundColor: '#F1F5F9',
+    backgroundColor: DuoTheme.colors.yellowLight,
     borderWidth: 1,
-    borderColor: DuoTheme.colors.borderDark,
+    borderColor: '#FCD34D',
   },
   actionBtnPurple: {
     backgroundColor: DuoTheme.colors.purple,
   },
   btnText: { color: '#FFF', fontWeight: '800', fontSize: 14.5 },
+  btnTextYellow: { color: DuoTheme.colors.yellowDark, fontWeight: '800', fontSize: 14.5 },
 
   /* Modals */
   modalOverlay: {
@@ -3314,7 +3177,7 @@ const styles = StyleSheet.create({
     borderColor: '#BFDBFE',
   },
   activeSetTitle: { fontWeight: '800', color: DuoTheme.colors.primaryDark, fontSize: 14 },
-  activeSetBet: { fontWeight: '700', color: DuoTheme.colors.primaryDark, fontSize: 13 },
+  activeSetBet: { fontWeight: '700', color: DuoTheme.colors.primaryDark, fontSize: 13, fontVariant: ['tabular-nums'] },
   matchupSelector: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3352,7 +3215,7 @@ const styles = StyleSheet.create({
     borderBottomColor: '#F1F5F9',
   },
   ledgerText: { fontSize: 13, color: DuoTheme.colors.grayDark, fontWeight: '600' },
-  ledgerAmount: { fontWeight: '800', fontSize: 13.5 },
+  ledgerAmount: { fontWeight: '800', fontSize: 13.5, fontVariant: ['tabular-nums'] },
 
   dropdownModalContent: {
     backgroundColor: '#FFF',
@@ -3397,33 +3260,43 @@ const styles = StyleSheet.create({
   checkoutTitle: { fontSize: 15, fontWeight: '800', color: DuoTheme.colors.greenDark },
   checkoutSub: { fontSize: 12.5, color: DuoTheme.colors.grayDark, marginTop: 2, fontWeight: '500' },
 
-  warningCard: {
-    backgroundColor: '#FFFBEB',
-    padding: 14,
+  potInfoBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: DuoTheme.colors.primaryLight,
     borderRadius: DuoTheme.borderRadius.md,
-    marginBottom: 14,
     borderWidth: 1,
-    borderColor: '#FDE68A',
+    borderColor: '#BFDBFE',
     borderLeftWidth: 4,
-    borderLeftColor: '#F59E0B',
+    borderLeftColor: DuoTheme.colors.primary,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
   },
-  warningTitle: { fontSize: 13.5, fontWeight: '800', color: '#B45309' },
-  warningText: { fontSize: 12.5, color: '#78350F', marginVertical: 4, lineHeight: 18 },
-  warningDetails: { flexDirection: 'row', gap: 10, marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#FDE68A' },
-  warningCol: { flex: 1, backgroundColor: '#FFFFFF', borderRadius: 8, padding: 8, borderWidth: 1, borderColor: '#FEF3C7' },
-  warningColHeader: { fontWeight: '700', fontSize: 12, color: DuoTheme.colors.grayDark, marginBottom: 4 },
-  warningPayoutText: { fontSize: 11.5, color: DuoTheme.colors.grayText, fontWeight: '600' },
+  potInfoLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  potInfoTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: DuoTheme.colors.primaryDark,
+    fontVariant: ['tabular-nums'],
+  },
+  potInfoMetaPill: {
+    backgroundColor: '#DBEAFE',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: DuoTheme.borderRadius.full,
+  },
+  potInfoMetaText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: DuoTheme.colors.primaryDark,
+    fontVariant: ['tabular-nums'],
+  },
 
-  sideBetsContainer: {
-    backgroundColor: '#FFFFFF',
-    padding: 14,
-    borderRadius: DuoTheme.borderRadius.md,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: DuoTheme.colors.border,
-    ...DuoTheme.shadows.card,
-  },
-  collapsibleHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   addSideBetBtn: {
     backgroundColor: DuoTheme.colors.primary,
     paddingVertical: 8,
@@ -3435,41 +3308,6 @@ const styles = StyleSheet.create({
     marginVertical: 8,
   },
   addSideBetBtnText: { color: '#FFF', fontSize: 12.5, fontWeight: '700' },
-  sideBetItem: {
-    backgroundColor: '#F8FAFC',
-    padding: 10,
-    borderRadius: DuoTheme.borderRadius.sm,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: DuoTheme.colors.border,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  completedSideBet: { opacity: 0.8, backgroundColor: '#F1F5F9' },
-  sideBetName: { fontSize: 13.5, fontWeight: '700', color: DuoTheme.colors.grayDark },
-  sideBetAmountText: { fontSize: 12, fontWeight: '700', color: DuoTheme.colors.grayDark, marginVertical: 2 },
-  sideBetSides: { fontSize: 11.5, color: DuoTheme.colors.grayText, lineHeight: 16 },
-  sideBetWinnerTag: { fontSize: 12, fontWeight: '700', color: DuoTheme.colors.green, marginTop: 3 },
-  sideBetActions: { flexDirection: 'row', gap: 6, alignItems: 'center' },
-  sbSettleBtn: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: DuoTheme.borderRadius.sm,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  sbDeleteBtn: {
-    padding: 6,
-    borderRadius: DuoTheme.borderRadius.sm,
-    borderWidth: 1,
-    borderColor: '#FECDD3',
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#FFF',
-  },
-  sbActionText: { color: '#FFF', fontSize: 11, fontWeight: '700' },
 
   finishSessionBtn: {
     backgroundColor: DuoTheme.colors.redLight,
@@ -3480,7 +3318,7 @@ const styles = StyleSheet.create({
     borderColor: '#FECDD3',
   },
   finishSessionBtnText: { color: DuoTheme.colors.red, fontSize: 12, fontWeight: '700' },
-  playerBreakdownText: { fontSize: 11, color: DuoTheme.colors.grayText, marginTop: 2 },
+  playerBreakdownText: { fontSize: 11, color: DuoTheme.colors.grayText, marginTop: 2, fontVariant: ['tabular-nums'] },
 
   dropdownContainer: {
     backgroundColor: '#FFFFFF',

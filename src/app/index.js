@@ -506,9 +506,9 @@ export default function HomeScreen() {
                   <Text style={styles.guideCardTitle}>Quy tắc Thắng / Thua</Text>
                 </View>
                 <Text style={styles.guideCardDesc}>
-                  • Mỗi người thua trả theo mức cược (mặc định 5.000đ/suất).{Platform.OS === 'web' ? '\n' : '\n'}
-                  • Kèo lệch người (4 vs 5): bên 4 người có thể chọn 1 người &quot;Gánh 2 suất (10.000đ)&quot; để tròn tiền 25k vs 25k.{Platform.OS === 'web' ? '\n' : '\n'}
-                  • Tiền sân cuối buổi làm tròn lên 1.000đ theo đầu người, phần dôi ra được giữ lại làm &quot;Tiền thừa buổi chơi&quot;.
+                  • Mỗi người thắng/thua theo mức cược chung của set (mặc định 5.000đ/suất).{'\n'}
+                  • Không tính kèo lệch: khi 2 đội khác quân số (VD 4 vs 5, cược 5.000đ), tổng tiền set tính theo đội đông hơn (25.000đ). Đội 5 người thắng/thua đều 5.000đ; đội 4 người chia đều 25.000đ (3 người 6.000đ và 1 người ngẫu nhiên 7.000đ).{'\n'}
+                  • Tiền sân cuối buổi có thể chia đều, chia theo set hoặc tự nhập mức thu tròn mỗi người.
                 </Text>
               </View>
 

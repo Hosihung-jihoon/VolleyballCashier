@@ -1,5 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { calculateSettlement } from './bettingEngine';
+import { calculateSettlement, createSeededRandom } from './bettingEngine';
+
+const generatePotSeed = () => Math.floor(Math.random() * 1e9) + 1;
+const getSetRandomFn = (setData) => (setData?.potSeed != null ? createSeededRandom(setData.potSeed) : Math.random);
 
 // Pub/Sub cho offline mode
 const localListeners = {};
@@ -164,6 +167,7 @@ export const startNewSet = async (pin, betAmount, previousTeams = null) => {
     winner: null,
     betAmount: betAmount,
     note: '',
+    potSeed: generatePotSeed(),
     matchup: previousTeams?.matchup || 'teamA_teamB',
     playerBets: previousTeams?.playerBets || {},
     teams: teamsData,
@@ -177,39 +181,91 @@ export const startNewSet = async (pin, betAmount, previousTeams = null) => {
   return setId;
 };
 
-// Cập nhật team (Thêm/Xóa người khỏi Team)
-export const updateSetTeams = async (pin, setId, teams) => {
+// ponytail: helpers dùng chung cho `sets` (trận chính) và `sideSets` (kèo phụ)
+const mutateSetEntry = async (pin, key, setId, mutator) => {
   const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  session.sets[setId].teams = teams;
-  // Set legacy fields for compatibility
-  if (teams.teamA) session.sets[setId].teamA = teams.teamA;
-  if (teams.teamB) session.sets[setId].teamB = teams.teamB;
-  if (teams.teamC) session.sets[setId].teamC = teams.teamC;
+  if (!session?.[key]?.[setId]) return;
+  mutator(session[key][setId]);
   await saveSessionData(pin, session);
 };
+
+const getSetTeamsMap = (s) => s.teams || { teamA: s.teamA, teamB: s.teamB, teamC: s.teamC };
+
+const settleSet = (s, winner) => calculateSettlement(
+  getSetTeamsMap(s), s.matchup, winner, s.betAmount, s.playerBets || {}, getSetRandomFn(s)
+).balanceChanges;
+
+const applyBalanceDelta = (session, balanceChanges, sign) => {
+  if (!session.players) session.players = {};
+  Object.entries(balanceChanges).forEach(([pid, change]) => {
+    if (session.players[pid]) session.players[pid].balance = (session.players[pid].balance || 0) + sign * change;
+  });
+};
+
+const finishSetIn = async (pin, key, setId, winner) => {
+  const session = await getSessionData(pin);
+  const s = session?.[key]?.[setId];
+  if (!s || s.status !== 'playing') return;
+  const balanceChanges = settleSet(s, winner);
+  applyBalanceDelta(session, balanceChanges, 1);
+  s.status = 'completed';
+  s.winner = winner;
+  if (!s.originalWinner) s.originalWinner = winner;
+  s.completedAt = Date.now();
+  s.balanceChanges = balanceChanges; // ponytail: snapshot balance changes for exact undo
+  await saveSessionData(pin, session);
+};
+
+const updateSetWinnerIn = async (pin, key, setId, newWinner) => {
+  const session = await getSessionData(pin);
+  const s = session?.[key]?.[setId];
+  if (!s || s.status !== 'completed' || s.winner === newWinner) return false;
+  if (!s.originalWinner) s.originalWinner = s.winner;
+  applyBalanceDelta(session, s.balanceChanges || settleSet(s, s.winner), -1);
+  const newChanges = settleSet(s, newWinner);
+  applyBalanceDelta(session, newChanges, 1);
+  s.winner = newWinner;
+  s.balanceChanges = newChanges;
+  s.isEdited = newWinner !== s.originalWinner;
+  await saveSessionData(pin, session);
+  return true;
+};
+
+const undoSetIn = async (pin, key, setId) => {
+  const session = await getSessionData(pin);
+  const s = session?.[key]?.[setId];
+  if (!s || s.status !== 'completed') return;
+  // ponytail: use snapshot balanceChanges when available to avoid recalculation drifts
+  applyBalanceDelta(session, s.balanceChanges || settleSet(s, s.winner), -1);
+  s.status = 'playing';
+  s.winner = null;
+  s.completedAt = null;
+  s.isEdited = true;
+  delete s.balanceChanges;
+  await saveSessionData(pin, session);
+};
+
+const setTeamsMutator = (teams, legacy) => (s) => {
+  s.teams = teams;
+  s.potSeed = generatePotSeed();
+  if (legacy) ['teamA', 'teamB', 'teamC'].forEach(t => { if (teams[t]) s[t] = teams[t]; });
+};
+
+// Cập nhật team (Thêm/Xóa người khỏi Team)
+export const updateSetTeams = (pin, setId, teams) => mutateSetEntry(pin, 'sets', setId, setTeamsMutator(teams, true));
 
 // Cập nhật tiền cược của set đang đấu
-export const updateSetBetAmount = async (pin, setId, betAmount) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  session.sets[setId].betAmount = betAmount;
-  await saveSessionData(pin, session);
-};
+export const updateSetBetAmount = (pin, setId, betAmount) => mutateSetEntry(pin, 'sets', setId, s => { s.betAmount = betAmount; });
 
 // Cập nhật ghi chú của set (đang đấu hoặc trong lịch sử)
-export const updateSetNote = async (pin, setId, note) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  session.sets[setId].note = typeof note === 'string' ? note : '';
-  await saveSessionData(pin, session);
-};
+export const updateSetNote = (pin, setId, note) => mutateSetEntry(pin, 'sets', setId, s => { s.note = typeof note === 'string' ? note : ''; });
 
 // Cập nhật matchup (Đội đấu)
 export const updateMatchup = async (pin, setId, matchup) => {
   const session = await getSessionData(pin);
   if (!session || !session.sets || !session.sets[setId]) return;
   session.sets[setId].matchup = matchup;
+  session.sets[setId].potSeed = generatePotSeed();
   await saveSessionData(pin, session);
 };
 
@@ -236,133 +292,20 @@ const applyPlayerBetUpdate = (playerBets, playerId, betValue) => {
 };
 
 // Cập nhật tiền cược của cá nhân trong set
-export const updatePlayerBet = async (pin, setId, playerId, amount) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  if (!session.sets[setId].playerBets) session.sets[setId].playerBets = {};
-  applyPlayerBetUpdate(session.sets[setId].playerBets, playerId, amount);
-  await saveSessionData(pin, session);
+const playerBetMutator = (playerId, amount) => (s) => {
+  if (!s.playerBets) s.playerBets = {};
+  applyPlayerBetUpdate(s.playerBets, playerId, amount);
 };
+export const updatePlayerBet = (pin, setId, playerId, amount) => mutateSetEntry(pin, 'sets', setId, playerBetMutator(playerId, amount));
 
 // Kết thúc set (Host bấm Thắng)
-export const finishSet = async (pin, setId, winner) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  const setData = session.sets[setId];
-  if (setData.status !== 'playing') return;
-
-  const { balanceChanges } = calculateSettlement(
-    setData.teams || { teamA: setData.teamA, teamB: setData.teamB, teamC: setData.teamC },
-    setData.matchup,
-    winner,
-    setData.betAmount,
-    setData.playerBets
-  );
-
-  if (!session.players) session.players = {};
-  Object.entries(balanceChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance + change;
-    }
-  });
-
-  session.sets[setId].status = 'completed';
-  session.sets[setId].winner = winner;
-  if (!session.sets[setId].originalWinner) {
-    session.sets[setId].originalWinner = winner;
-  }
-  session.sets[setId].completedAt = Date.now();
-  session.sets[setId].balanceChanges = balanceChanges; // ponytail: snapshot balance changes for exact undo
-
-  await saveSessionData(pin, session);
-};
+export const finishSet = (pin, setId, winner) => finishSetIn(pin, 'sets', setId, winner);
 
 // Chỉnh sửa đội thắng của set trong lịch sử (đổi kết quả và gán/hủy tag isEdited)
-export const updateSetWinner = async (pin, setId, newWinner) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return false;
-  const setData = session.sets[setId];
-  if (setData.status !== 'completed' || setData.winner === newWinner) return false;
-
-  if (!setData.originalWinner) {
-    setData.originalWinner = setData.winner;
-  }
-
-  // 1. Hoàn trả balance cũ
-  const oldChanges = setData.balanceChanges || calculateSettlement(
-    setData.teams || { teamA: setData.teamA, teamB: setData.teamB, teamC: setData.teamC },
-    setData.matchup,
-    setData.winner,
-    setData.betAmount,
-    setData.playerBets
-  ).balanceChanges;
-
-  if (!session.players) session.players = {};
-  Object.entries(oldChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance - change;
-    }
-  });
-
-  // 2. Tính balance mới
-  const { balanceChanges: newChanges } = calculateSettlement(
-    setData.teams || { teamA: setData.teamA, teamB: setData.teamB, teamC: setData.teamC },
-    setData.matchup,
-    newWinner,
-    setData.betAmount,
-    setData.playerBets
-  );
-
-  // 3. Cộng balance mới
-  Object.entries(newChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance + change;
-    }
-  });
-
-  setData.winner = newWinner;
-  setData.balanceChanges = newChanges;
-  setData.isEdited = (newWinner !== setData.originalWinner);
-
-  await saveSessionData(pin, session);
-  return true;
-};
+export const updateSetWinner = (pin, setId, newWinner) => updateSetWinnerIn(pin, 'sets', setId, newWinner);
 
 // HOÀN TÁC set (Undo)
-export const undoSet = async (pin, setId) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sets || !session.sets[setId]) return;
-  const setData = session.sets[setId];
-  if (setData.status !== 'completed') return;
-
-  // ponytail: use snapshot balanceChanges when available to avoid recalculation drifts
-  const balanceChanges = setData.balanceChanges || calculateSettlement(
-    setData.teams || { teamA: setData.teamA, teamB: setData.teamB, teamC: setData.teamC },
-    setData.matchup,
-    setData.winner,
-    setData.betAmount,
-    setData.playerBets
-  ).balanceChanges;
-
-  if (!session.players) session.players = {};
-  Object.entries(balanceChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance - change;
-    }
-  });
-
-  session.sets[setId].status = 'playing';
-  session.sets[setId].winner = null;
-  session.sets[setId].completedAt = null;
-  session.sets[setId].isEdited = true; // ponytail: mark set as edited
-  delete session.sets[setId].balanceChanges;
-
-  await saveSessionData(pin, session);
-};
+export const undoSet = (pin, setId) => undoSetIn(pin, 'sets', setId);
 
 // Thêm Đội mới (Dành cho Host)
 export const addTeamToSession = async (pin, setId) => {
@@ -680,6 +623,7 @@ export const startNewSideSet = async (pin, betAmount, sideMatchId, previousTeams
     winner: null,
     betAmount: betAmount,
     note: '',
+    potSeed: generatePotSeed(),
     matchup: 'teamA_teamB',
     playerBets: {},
     teams: teamsData,
@@ -690,148 +634,18 @@ export const startNewSideSet = async (pin, betAmount, sideMatchId, previousTeams
 };
 
 // Cập nhật đội kèo phụ (Thêm/Xóa người)
-export const updateSideSetTeams = async (pin, setId, teams) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  session.sideSets[setId].teams = teams;
-  await saveSessionData(pin, session);
-};
+export const updateSideSetTeams = (pin, setId, teams) => mutateSetEntry(pin, 'sideSets', setId, setTeamsMutator(teams, false));
 
 // Cập nhật tiền cược kèo phụ đang đấu
-export const updateSideSetBetAmount = async (pin, setId, betAmount) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  session.sideSets[setId].betAmount = betAmount;
-  await saveSessionData(pin, session);
-};
+export const updateSideSetBetAmount = (pin, setId, betAmount) => mutateSetEntry(pin, 'sideSets', setId, s => { s.betAmount = betAmount; });
 
 // Cập nhật ghi chú set kèo phụ
-export const updateSideSetNote = async (pin, setId, note) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  session.sideSets[setId].note = typeof note === 'string' ? note : '';
-  await saveSessionData(pin, session);
-};
+export const updateSideSetNote = (pin, setId, note) => mutateSetEntry(pin, 'sideSets', setId, s => { s.note = typeof note === 'string' ? note : ''; });
 
-// Kết thúc set kèo phụ
-export const finishSideSet = async (pin, setId, winner) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  const setData = session.sideSets[setId];
-  if (setData.status !== 'playing') return;
-
-  const { balanceChanges } = calculateSettlement(
-    setData.teams,
-    setData.matchup,
-    winner,
-    setData.betAmount,
-    setData.playerBets || {}
-  );
-
-  if (!session.players) session.players = {};
-  Object.entries(balanceChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance + change;
-    }
-  });
-
-  session.sideSets[setId].status = 'completed';
-  session.sideSets[setId].winner = winner;
-  if (!session.sideSets[setId].originalWinner) {
-    session.sideSets[setId].originalWinner = winner;
-  }
-  session.sideSets[setId].completedAt = Date.now();
-  session.sideSets[setId].balanceChanges = balanceChanges;
-
-  await saveSessionData(pin, session);
-};
-
-// Chỉnh sửa đội thắng của kèo phụ trong lịch sử
-export const updateSideSetWinner = async (pin, setId, newWinner) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return false;
-  const setData = session.sideSets[setId];
-  if (setData.status !== 'completed' || setData.winner === newWinner) return false;
-
-  if (!setData.originalWinner) {
-    setData.originalWinner = setData.winner;
-  }
-
-  const oldChanges = setData.balanceChanges || calculateSettlement(
-    setData.teams,
-    setData.matchup,
-    setData.winner,
-    setData.betAmount,
-    setData.playerBets || {}
-  ).balanceChanges;
-
-  if (!session.players) session.players = {};
-  Object.entries(oldChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      session.players[pid].balance = (session.players[pid].balance || 0) - change;
-    }
-  });
-
-  const { balanceChanges: newChanges } = calculateSettlement(
-    setData.teams,
-    setData.matchup,
-    newWinner,
-    setData.betAmount,
-    setData.playerBets || {}
-  );
-
-  Object.entries(newChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      session.players[pid].balance = (session.players[pid].balance || 0) + change;
-    }
-  });
-
-  setData.winner = newWinner;
-  setData.balanceChanges = newChanges;
-  setData.isEdited = (newWinner !== setData.originalWinner);
-
-  await saveSessionData(pin, session);
-  return true;
-};
-
-// Hoàn tác set kèo phụ
-export const undoSideSet = async (pin, setId) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  const setData = session.sideSets[setId];
-  if (setData.status !== 'completed') return;
-
-  const balanceChanges = setData.balanceChanges || calculateSettlement(
-    setData.teams,
-    setData.matchup,
-    setData.winner,
-    setData.betAmount,
-    setData.playerBets || {}
-  ).balanceChanges;
-
-  if (!session.players) session.players = {};
-  Object.entries(balanceChanges).forEach(([pid, change]) => {
-    if (session.players[pid]) {
-      const currentBalance = session.players[pid].balance || 0;
-      session.players[pid].balance = currentBalance - change;
-    }
-  });
-
-  session.sideSets[setId].status = 'playing';
-  session.sideSets[setId].winner = null;
-  session.sideSets[setId].completedAt = null;
-  session.sideSets[setId].isEdited = true;
-  delete session.sideSets[setId].balanceChanges;
-
-  await saveSessionData(pin, session);
-};
+// Kết thúc / chỉnh sửa / hoàn tác set kèo phụ
+export const finishSideSet = (pin, setId, winner) => finishSetIn(pin, 'sideSets', setId, winner);
+export const updateSideSetWinner = (pin, setId, newWinner) => updateSetWinnerIn(pin, 'sideSets', setId, newWinner);
+export const undoSideSet = (pin, setId) => undoSetIn(pin, 'sideSets', setId);
 
 // Cập nhật cược riêng của thành viên trong kèo phụ
-export const updateSidePlayerBet = async (pin, setId, playerId, amount) => {
-  const session = await getSessionData(pin);
-  if (!session || !session.sideSets || !session.sideSets[setId]) return;
-  if (!session.sideSets[setId].playerBets) session.sideSets[setId].playerBets = {};
-  applyPlayerBetUpdate(session.sideSets[setId].playerBets, playerId, amount);
-  await saveSessionData(pin, session);
-};
+export const updateSidePlayerBet = (pin, setId, playerId, amount) => mutateSetEntry(pin, 'sideSets', setId, playerBetMutator(playerId, amount));

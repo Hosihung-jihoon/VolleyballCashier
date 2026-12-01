@@ -1,4 +1,53 @@
 // lib/bettingEngine.js
+export const createSeededRandom = (seed) => {
+  let state = (Number(seed) >>> 0) || 1;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+const distributePot = (entries, pot, randomFn) => {
+  if (pot <= 0 || entries.length === 0) {
+    return Object.fromEntries(entries.map(e => [e.pid, 0]));
+  }
+  const totalWeight = entries.reduce((sum, e) => sum + e.weight, 0);
+  if (totalWeight <= 0) {
+    return Object.fromEntries(entries.map(e => [e.pid, 0]));
+  }
+
+  let baseSum = 0;
+  const items = entries.map(e => {
+    const exact = pot * (e.weight / totalWeight);
+    const base = Math.floor(exact / 1000) * 1000;
+    baseSum += base;
+    return {
+      pid: e.pid,
+      base,
+      frac: exact - base,
+      rand: randomFn(),
+    };
+  });
+
+  const remainingUnits = Math.round((pot - baseSum) / 1000);
+  const ranked = [...items].sort((a, b) => {
+    const fracDiff = b.frac - a.frac;
+    if (Math.abs(fracDiff) >= 1e-6) return fracDiff;
+    return b.rand - a.rand;
+  });
+
+  const shares = {};
+  items.forEach(item => {
+    shares[item.pid] = (shares[item.pid] || 0) + item.base;
+  });
+  for (let i = 0; i < remainingUnits && i < ranked.length; i++) {
+    shares[ranked[i].pid] += 1000;
+  }
+  return shares;
+};
+
 export const calculateSettlement = (firstArg, ...args) => {
   let teamsMap = {};
   let matchup, winner, betAmount, playerBets, randomFn = Math.random;
@@ -130,75 +179,48 @@ export const calculateSettlement = (firstArg, ...args) => {
     }
   });
 
-  // 1. Tính tiền bên thua trả (cho người chơi không có cược 1-on-1, làm tròn lên 1000đ)
-  losingSlots.forEach(slot => {
-    const activeSlotPids = slot.filter(pid => !hasDirectBet[pid]);
-    if (activeSlotPids.length === 0) return;
+  // 1-4. Chia Pot đối xứng theo thứ tự cặp đấu cố định (không tính kèo lệch)
+  const leftKey = playingKeys[0];
+  const rightKey = playingKeys[1];
 
-    activeSlotPids.forEach(pid => {
-      const pBet = getPoolBetAmount(playerBets && playerBets[pid], betAmount);
-      const rawLoss = pBet / activeSlotPids.length;
-      const roundedLoss = Math.ceil(rawLoss / 1000) * 1000;
-      balanceChanges[pid] = (balanceChanges[pid] || 0) - roundedLoss;
-      totalCollected += roundedLoss;
-    });
-  });
-
-  // 2. Tính tiền bên thắng dự kiến nhận
-  let totalExpected = 0;
-  winningSlots.forEach(slot => {
-    const activeSlotPids = slot.filter(pid => !hasDirectBet[pid]);
-    if (activeSlotPids.length === 0) return;
-
-    activeSlotPids.forEach(pid => {
-      const pBet = getPoolBetAmount(playerBets && playerBets[pid], betAmount);
-      const rawWin = pBet / activeSlotPids.length;
-      totalExpected += rawWin;
-    });
-  });
-
-  // 3. Phân phối tiền thu được cho bên thắng (tỷ lệ theo tiền cược)
-  winningSlots.forEach(slot => {
-    const activeSlotPids = slot.filter(pid => !hasDirectBet[pid]);
-    if (activeSlotPids.length === 0) return;
-
-    activeSlotPids.forEach(pid => {
-      const pBet = getPoolBetAmount(playerBets && playerBets[pid], betAmount);
-      const rawWin = pBet / activeSlotPids.length;
-      const winRaw = totalExpected > 0 ? rawWin * (totalCollected / totalExpected) : 0;
-      const roundedWin = Math.round(winRaw / 1000) * 1000;
-      balanceChanges[pid] = (balanceChanges[pid] || 0) + roundedWin;
-    });
-  });
-
-  // 4. Đảm bảo tổng số tiền thay đổi bằng 0 (Zero-sum) bằng cách bù trừ sai số làm tròn ngẫu nhiên trong nhóm thắng cao nhất
-  let sumChanges = 0;
-  const poolKeys = Object.keys(balanceChanges).filter(pid => !hasDirectBet[pid]);
-  poolKeys.forEach(k => { sumChanges += balanceChanges[k]; });
-
-  if (sumChanges !== 0 && poolKeys.length > 0) {
-    let maxVal = -1;
-    const candidates = [];
-    winningSlots.forEach(slot => {
+  const collectEntries = (slots) => {
+    const list = [];
+    slots.forEach(slot => {
       const activeSlotPids = slot.filter(pid => !hasDirectBet[pid]);
+      if (activeSlotPids.length === 0) return;
       activeSlotPids.forEach(pid => {
-        if (balanceChanges[pid] !== undefined) {
-          const absVal = Math.abs(balanceChanges[pid]);
-          if (absVal > maxVal) {
-            maxVal = absVal;
-            candidates.length = 0;
-            candidates.push(pid);
-          } else if (absVal === maxVal) {
-            candidates.push(pid);
-          }
-        }
+        const pBet = getPoolBetAmount(playerBets && playerBets[pid], betAmount);
+        list.push({ pid, weight: pBet / activeSlotPids.length });
       });
     });
-    const bestKey = candidates.length > 0
-      ? candidates[Math.floor(randomFn() * candidates.length)]
-      : poolKeys[Math.floor(randomFn() * poolKeys.length)];
-    balanceChanges[bestKey] = balanceChanges[bestKey] - sumChanges;
-  }
+    return list;
+  };
+
+  const leftSlots = Object.values(teamsMap[leftKey]?.slots || {});
+  const rightSlots = Object.values(teamsMap[rightKey]?.slots || {});
+  const leftEntries = collectEntries(leftSlots);
+  const rightEntries = collectEntries(rightSlots);
+
+  const leftExpected = leftEntries.reduce((sum, e) => sum + e.weight, 0);
+  const rightExpected = rightEntries.reduce((sum, e) => sum + e.weight, 0);
+  const rawPot = (leftEntries.length > 0 && rightEntries.length > 0)
+    ? Math.max(leftExpected, rightExpected)
+    : 0;
+  const pot = rawPot > 0 ? Math.ceil(rawPot / 1000) * 1000 : 0;
+  totalCollected = pot;
+
+  const leftShares = distributePot(leftEntries, pot, randomFn);
+  const rightShares = distributePot(rightEntries, pot, randomFn);
+
+  const leftSign = leftKey === winnerKey ? 1 : -1;
+  leftEntries.forEach(({ pid }) => {
+    balanceChanges[pid] = (balanceChanges[pid] || 0) + leftSign * (leftShares[pid] || 0);
+  });
+
+  const rightSign = rightKey === winnerKey ? 1 : -1;
+  rightEntries.forEach(({ pid }) => {
+    balanceChanges[pid] = (balanceChanges[pid] || 0) + rightSign * (rightShares[pid] || 0);
+  });
 
   // 5. Kèo kèm riêng nhiều đối thủ (cộng thêm trên kèo chung)
   const winningPidSet = new Set(winningSlots.flat());

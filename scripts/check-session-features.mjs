@@ -31,6 +31,7 @@ registerHooks({
 });
 
 const api = await import(apiUrl.href);
+const { calculateSettlement, createSeededRandom } = await import(new URL('../src/lib/bettingEngine.js', import.meta.url).href);
 
 // Nạp findDropTarget từ src/components/draggable-player.js
 const dragSrc = fs.readFileSync(new URL('../src/components/draggable-player.js', import.meta.url), 'utf8');
@@ -159,5 +160,45 @@ const { findDropTarget } = dragMod.exports;
   console.log('PASS FEAT-05 findDropTarget identifies playing, resting, and waiting zones');
 }
 
-console.log('Session features check OK (5 cases)');
+// FEAT-06: potSeed sinh theo set, đổi khi đổi đội hình và khớp 100% giữa preview và finishSet (4v5)
+{
+  state.values.clear();
+  const names = ['An', 'Bình', 'Cường', 'Dũng', 'E1', 'E2', 'E3', 'E4', 'E5'];
+  const { pin } = await api.createSession(names);
+  const setId = await api.startNewSet(pin, 5000);
+  let session = JSON.parse(state.values.get(`local_session_${pin}`));
+  const seedAfterCreate = session.sets[setId].potSeed;
+  assert.ok(Number.isInteger(seedAfterCreate) && seedAfterCreate > 0, 'startNewSet phải sinh potSeed hợp lệ');
+
+  const pids = Object.keys(session.players);
+  const teamA = { name: 'Team A', slots: Object.fromEntries(pids.slice(0, 4).map((id, i) => [`slot_${i + 1}`, [id]])) };
+  const teamB = { name: 'Team B', slots: Object.fromEntries(pids.slice(4, 9).map((id, i) => [`slot_${i + 1}`, [id]])) };
+  await api.updateSetTeams(pin, setId, { teamA, teamB });
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  const seedAfterTeams = session.sets[setId].potSeed;
+  assert.ok(Number.isInteger(seedAfterTeams) && seedAfterTeams > 0);
+
+  const preview = calculateSettlement(
+    session.sets[setId].teams,
+    session.sets[setId].matchup,
+    'teamA',
+    5000,
+    {},
+    createSeededRandom(seedAfterTeams)
+  );
+  await api.finishSet(pin, setId, 'teamA');
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  assert.deepEqual(session.sets[setId].balanceChanges, preview.balanceChanges);
+  assert.deepEqual(
+    pids.slice(0, 4).map(id => session.players[id].balance).sort((a, b) => a - b),
+    [6000, 6000, 6000, 7000]
+  );
+  assert.deepEqual(
+    pids.slice(4, 9).map(id => session.players[id].balance),
+    [-5000, -5000, -5000, -5000, -5000]
+  );
+  console.log('PASS FEAT-06 potSeed syncs preview and finishSet on 4v5');
+}
+
+console.log('Session features check OK (6 cases)');
 
