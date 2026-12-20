@@ -7,7 +7,7 @@ import { DraggablePlayer, findDropTarget } from '../components/draggable-player'
 import { KeyboardSafeModal, KeyboardSafeView } from '../components/keyboard-safe-view';
 import { DuoTheme } from '../constants/theme';
 import { calculateSettlement, createSeededRandom } from '../lib/bettingEngine';
-import { addPlayerToSession, addSideMatch, deleteSideMatch, addTeamToSession, deleteTeamFromSession, finishSession, finishSet, finishSideSet, startNewSet, startNewSideSet, subscribeToSession, togglePlayerSettled, undoFinishSession, undoSet, undoSideSet, updateMatchup, updatePlayerBet, updateSetBetAmount, updateSetNote, updateSetTeams, updateSetWinner, updateSidePlayerBet, updateSideSetBetAmount, updateSideSetNote, updateSideSetTeams, updateSideSetWinner } from '../lib/sessionApi';
+import { addPlayerToSession, addSideMatch, deletePlayerFromSession, deleteSideMatch, addTeamToSession, deleteTeamFromSession, finishSession, finishSet, finishSideSet, startNewSet, startNewSideSet, subscribeToSession, togglePlayerSettled, undoFinishSession, undoSet, undoSideSet, updateMatchup, updatePlayerNote, updatePlayerBet, updateSetBetAmount, updateSetNote, updateSetTeams, updateSetWinner, updateSidePlayerBet, updateSideSetBetAmount, updateSideSetNote, updateSideSetTeams, updateSideSetWinner } from '../lib/sessionApi';
 
 const formatMoney = (val) => {
   if (val === null || val === undefined || val === '') return '';
@@ -107,6 +107,7 @@ export default function SessionScreen() {
   // Custom states for the new features
   const [customBetModalData, setCustomBetModalData] = useState(null); // { playerId, playerName, poolAmount, sideOpponents }
   const [ledgerModalData, setLedgerModalData] = useState(null); // { playerId, name }
+  const [playerNoteDraft, setPlayerNoteDraft] = useState('');
   const [matchupDropdownData, setMatchupDropdownData] = useState(null); // { side, currentLeft, currentRight }
 
   // States for Finish Session
@@ -417,6 +418,31 @@ export default function SessionScreen() {
           showAlert("Thành công", `Đã xóa "${matchName}"!`);
         }
       }
+    ]);
+  };
+
+  const hasAnyCompletedSet =
+    Object.values(session?.sets || {}).some(s => s?.status === 'completed') ||
+    Object.values(session?.sideSets || {}).some(s => s?.status === 'completed');
+  const canDeleteMembers = isHost && !hasAnyCompletedSet && session?.meta?.status !== 'finished';
+
+  const handleDeletePlayer = (pid) => {
+    const name = players[pid]?.name || pid;
+    showAlert('Xóa thành viên', `Xóa "${name}" khỏi buổi chơi?`, [
+      { text: 'Hủy' },
+      {
+        text: 'Xóa',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await deletePlayerFromSession(pin, pid);
+            if (teamPickerPlayerId === pid) setTeamPickerPlayerId(null);
+            if (sideTeamPickerPlayerId === pid) setSideTeamPickerPlayerId(null);
+          } catch (e) {
+            showAlert('Không thể xóa', e?.message || 'Không thể xóa thành viên.');
+          }
+        },
+      },
     ]);
   };
 
@@ -1093,25 +1119,32 @@ export default function SessionScreen() {
           {waiting.map(pid => {
             const isDragged = draggingPlayer?.pid === pid;
             return (
-              <DraggablePlayer
-                key={pid}
-                disabled={!(isHost && isPlaying && !sub)}
-                onDragStart={(x, y) => handleDragStart(pid, players[pid]?.name || pid, 'waiting', x, y)}
-                onDragMove={handleDragMove}
-                onDragEnd={handleDragEnd}
-              >
-                <TouchableOpacity
-                  style={[
-                    styles.chip,
-                    pickerId === pid && styles.selectedChip,
-                    isDragged && styles.dragSourceHidden,
-                  ]}
-                  disabled={!isHost || !isPlaying || !!sub}
-                  onPress={() => onWaitingPlayerPress(pid)}
+              <View key={pid} style={[styles.waitingChipWrap, isDragged && styles.dragSourceHidden]}>
+                <DraggablePlayer
+                  disabled={!(isHost && isPlaying && !sub)}
+                  onDragStart={(x, y) => handleDragStart(pid, players[pid]?.name || pid, 'waiting', x, y)}
+                  onDragMove={handleDragMove}
+                  onDragEnd={handleDragEnd}
                 >
-                  <Text style={styles.chipText}>{players[pid]?.name}</Text>
-                </TouchableOpacity>
-              </DraggablePlayer>
+                  <TouchableOpacity
+                    style={[styles.chip, pickerId === pid && styles.selectedChip]}
+                    disabled={!isHost || !isPlaying || !!sub}
+                    onPress={() => onWaitingPlayerPress(pid)}
+                  >
+                    <Text style={styles.chipText}>{players[pid]?.name}</Text>
+                  </TouchableOpacity>
+                </DraggablePlayer>
+                {canDeleteMembers && (
+                  <TouchableOpacity
+                    style={styles.deleteWaitingChipBtn}
+                    onPress={() => handleDeletePlayer(pid)}
+                    hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+                    accessibilityLabel={`Xóa ${players[pid]?.name || pid}`}
+                  >
+                    <Ionicons name="close-circle" size={18} color={DuoTheme.colors.red} />
+                  </TouchableOpacity>
+                )}
+              </View>
             );
           })}
           {waiting.length === 0 && <Text style={{ color: '#999' }}>Tất cả đã lên sân!</Text>}
@@ -1601,7 +1634,7 @@ export default function SessionScreen() {
               <View key={pid} style={[styles.playerBalanceRow, isSettled && styles.settledRow]}>
                 <TouchableOpacity 
                   style={{ flex: 1, paddingVertical: 4, flexDirection: 'row', alignItems: 'center' }} 
-                  onPress={() => setLedgerModalData({ playerId: pid, name: p.name })}
+                  onPress={() => { setPlayerNoteDraft(p.note || ''); setLedgerModalData({ playerId: pid, name: p.name }); }}
                 >
                   <View style={[styles.playerAvatar, { backgroundColor: isSettled ? '#E2E8F0' : '#EFF6FF' }]}>
                     <Text style={[styles.playerAvatarText, { color: isSettled ? '#64748B' : DuoTheme.colors.primary }]}>
@@ -1620,6 +1653,11 @@ export default function SessionScreen() {
                         </View>
                       )}
                     </View>
+                    {!!p.note?.trim() && (
+                      <Text style={styles.playerNotePreview} numberOfLines={1}>
+                        Ghi chú: {p.note.trim()}
+                      </Text>
+                    )}
                     {session.meta?.status === 'finished' && courtFeeShare > 0 ? (
                       <Text style={styles.playerBreakdownText}>
                         Cược: {balanceBeforeCourtFee > 0 ? '+' : ''}{formatMoney(balanceBeforeCourtFee)}đ | Sân: -{formatMoney(courtFeeShare)}đ
@@ -1787,55 +1825,6 @@ export default function SessionScreen() {
           </View>
         </Modal>
 
-        {/* Modal chi tiết lịch sử giao dịch thành viên (Ledger) */}
-        <Modal
-          visible={!!ledgerModalData}
-          transparent={true}
-          animationType="slide"
-          onRequestClose={() => setLedgerModalData(null)}
-          statusBarTranslucent={true}
-        >
-          {ledgerModalData && (
-            <View style={styles.modalOverlay}>
-              <View style={styles.modalContent}>
-                 <Text style={styles.modalTitle}>Lịch sử cược: {ledgerModalData.name}</Text>
-                 <Text style={styles.modalSubTitle}>Chi tiết cộng/trừ tiền từng set đấu và kèo phụ</Text>
- 
-                 <ScrollView style={{ maxHeight: 300, marginVertical: 10 }}>
-                   {getPlayerLedger(ledgerModalData.playerId).map((item, index) => {
-                     const chg = Math.round(item.change);
-                     const betSummary = (item.type === 'set' || item.type === 'sideSet')
-                       ? formatPlayerBetSummary(ledgerModalData.playerId, item.playerBets, players)
-                       : '';
-                     return (
-                       <View key={index} style={styles.ledgerRow}>
-                         <View style={{ flex: 1 }}>
-                           <Text style={styles.ledgerText}>{item.title} ({item.roleInSet})</Text>
-                           {betSummary !== '' && (
-                             <Text style={{ fontSize: 11, color: DuoTheme.colors.orangeDark }}>
-                               Cược riêng: {betSummary}
-                             </Text>
-                           )}
-                         </View>
-                         <Text style={[styles.ledgerAmount, { color: chg > 0 ? DuoTheme.colors.green : chg < 0 ? DuoTheme.colors.red : DuoTheme.colors.grayDark }]}>
-                           {chg > 0 ? '+' : ''}{chg.toLocaleString('vi-VN')}đ
-                         </Text>
-                       </View>
-                     );
-                   })}
-                   {getPlayerLedger(ledgerModalData.playerId).length === 0 && (
-                     <Text style={{ textAlign: 'center', color: '#999', marginVertical: 20 }}>Chưa tham gia set đấu hay kèo phụ nào.</Text>
-                   )}
-                 </ScrollView>
-
-                <TouchableOpacity style={styles.modalCloseBtn} onPress={() => setLedgerModalData(null)}>
-                  <Text style={styles.modalCloseText}>Đóng</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-        </Modal>
-
         {/* Modal chọn đội thi đấu (Matchup Dropdown) */}
         <Modal
           visible={!!matchupDropdownData}
@@ -1980,6 +1969,89 @@ export default function SessionScreen() {
         </View>
       )}
       </KeyboardSafeView>
+
+      {/* Modal chi tiết lịch sử giao dịch thành viên (Ledger) + ghi chú thành viên */}
+      {ledgerModalData && (() => {
+        const ledgerPid = ledgerModalData.playerId;
+        const savedNote = players[ledgerPid]?.note || '';
+        const ledgerItems = getPlayerLedger(ledgerPid);
+        return (
+          <KeyboardSafeModal
+            visible={!!ledgerModalData}
+            onRequestClose={() => setLedgerModalData(null)}
+            overlayStyle={styles.modalOverlay}
+          >
+            <View style={[styles.modalContent, { maxHeight: '100%' }]}>
+              <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+                <Text style={styles.modalTitle}>Lịch sử cược: {ledgerModalData.name}</Text>
+                <Text style={styles.modalSubTitle}>Chi tiết cộng/trừ tiền từng set đấu và kèo phụ</Text>
+
+                {(isHost || !!savedNote.trim()) && (
+                  <View style={{ marginBottom: 12 }}>
+                    <Text style={{ fontWeight: 'bold', fontSize: 13, marginBottom: 6, color: '#333' }}>Ghi chú thành viên:</Text>
+                    {isHost ? (
+                      <View style={{ gap: 8 }}>
+                        <TextInput
+                          style={[styles.addPlayerInput, { flex: 0, width: '100%', marginRight: 0, minHeight: 54, textAlignVertical: 'top' }]}
+                          placeholder="VD: chưa trả tiền sân, CK VCB..."
+                          maxLength={200}
+                          value={playerNoteDraft}
+                          onChangeText={setPlayerNoteDraft}
+                          multiline
+                        />
+                        <TouchableOpacity
+                          style={[styles.actionBtn, { backgroundColor: DuoTheme.colors.primary, flex: 0, marginHorizontal: 0, height: 42 }]}
+                          onPress={async () => {
+                            await updatePlayerNote(pin, ledgerPid, playerNoteDraft);
+                            showAlert("Thành công", "Đã lưu ghi chú thành viên!");
+                          }}
+                        >
+                          <Text style={styles.btnText}>Lưu ghi chú</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <View style={styles.noteCard}>
+                        <Text style={styles.noteReadonlyText}>{savedNote}</Text>
+                      </View>
+                    )}
+                  </View>
+                )}
+
+                <View style={{ marginVertical: 10 }}>
+                  {ledgerItems.map((item, index) => {
+                    const chg = Math.round(item.change);
+                    const betSummary = (item.type === 'set' || item.type === 'sideSet')
+                      ? formatPlayerBetSummary(ledgerPid, item.playerBets, players)
+                      : '';
+                    return (
+                      <View key={index} style={styles.ledgerRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.ledgerText}>{item.title} ({item.roleInSet})</Text>
+                          {betSummary !== '' && (
+                            <Text style={{ fontSize: 11, color: DuoTheme.colors.orangeDark }}>
+                              Cược riêng: {betSummary}
+                            </Text>
+                          )}
+                        </View>
+                        <Text style={[styles.ledgerAmount, { color: chg > 0 ? DuoTheme.colors.green : chg < 0 ? DuoTheme.colors.red : DuoTheme.colors.grayDark }]}>
+                          {chg > 0 ? '+' : ''}{chg.toLocaleString('vi-VN')}đ
+                        </Text>
+                      </View>
+                    );
+                  })}
+                  {ledgerItems.length === 0 && (
+                    <Text style={{ textAlign: 'center', color: '#999', marginVertical: 20 }}>Chưa tham gia set đấu hay kèo phụ nào.</Text>
+                  )}
+                </View>
+
+                <TouchableOpacity style={styles.modalCloseBtn} onPress={() => setLedgerModalData(null)}>
+                  <Text style={styles.modalCloseText}>Đóng</Text>
+                </TouchableOpacity>
+              </ScrollView>
+            </View>
+          </KeyboardSafeModal>
+        );
+      })()}
 
       {/* Modal Kết thúc buổi chơi */}
       {finishModalVisible && (() => {
@@ -2932,6 +3004,9 @@ const styles = StyleSheet.create({
   },
   addBtnText: { color: '#FFF', fontSize: 20, fontWeight: '800' },
   chipsContainer: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  waitingChipWrap: { flexDirection: 'row', alignItems: 'center', gap: 2 },
+  deleteWaitingChipBtn: { padding: 2 },
+  playerNotePreview: { fontSize: 11.5, color: DuoTheme.colors.primaryDark, fontWeight: '600', marginTop: 2 },
   chip: {
     backgroundColor: '#F8FAFC',
     paddingHorizontal: 14,

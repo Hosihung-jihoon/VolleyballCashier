@@ -200,5 +200,62 @@ const { findDropTarget } = dragMod.exports;
   console.log('PASS FEAT-06 potSeed syncs preview and finishSet on 4v5');
 }
 
-console.log('Session features check OK (6 cases)');
+// FEAT-07: Xóa thành viên chỉ khi chưa có set hoàn thành + dọn dấu vết trong set
+{
+  state.values.clear();
+  const { pin } = await api.createSession(['An', 'Bình', 'Cường']);
+  let session = JSON.parse(state.values.get(`local_session_${pin}`));
+  const [an, binh] = Object.keys(session.players);
+  const setId = await api.startNewSet(pin, 5000);
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  const teams = session.sets[setId].teams;
+  teams.teamA.slots = { s1: [an] };
+  teams.teamB.slots = { s1: [binh] };
+  await api.updateSetTeams(pin, setId, teams);
+  await api.updatePlayerBet(pin, setId, an, { sideOpponents: { [binh]: 3000 } });
+  await api.updatePlayerBet(pin, setId, binh, { sideOpponents: { [an]: 3000 } });
+
+  assert.equal(await api.deletePlayerFromSession(pin, an), true);
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  assert.equal(session.players[an], undefined);
+  assert.deepEqual(session.sets[setId].teams.teamA.slots, {});
+  assert.deepEqual(session.sets[setId].teamA.slots, {});
+  assert.equal(session.sets[setId].playerBets[an], undefined);
+  assert.ok(!JSON.stringify(session.sets[setId].playerBets).includes(an), 'sideOpponents must not reference deleted player');
+
+  await api.finishSet(pin, setId, 'teamA');
+  await assert.rejects(api.deletePlayerFromSession(pin, binh), /đã có set hoàn thành/);
+
+  // Chỉ cần 1 kèo phụ hoàn thành cũng khóa việc xóa
+  state.values.clear();
+  const side = await api.createSession(['An', 'Bình']);
+  await api.addSideMatch(side.pin, 'Kèo A', 5000);
+  session = JSON.parse(state.values.get(`local_session_${side.pin}`));
+  const [p1] = Object.keys(session.players);
+  const sideMatchId = Object.keys(session.sideMatches)[0];
+  const sideSetId = await api.startNewSideSet(side.pin, 5000, sideMatchId);
+  await api.finishSideSet(side.pin, sideSetId, 'teamA');
+  await assert.rejects(api.deletePlayerFromSession(side.pin, p1), /đã có set hoàn thành/);
+  console.log('PASS FEAT-07 delete member scrubs sets and is blocked after a completed set');
+}
+
+// FEAT-08: Ghi chú thành viên cố định cả buổi
+{
+  state.values.clear();
+  const { pin } = await api.createSession(['An']);
+  let session = JSON.parse(state.values.get(`local_session_${pin}`));
+  const [pid] = Object.keys(session.players);
+  await api.updatePlayerNote(pin, pid, '   Chưa đóng tiền sân   ');
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  assert.equal(session.players[pid].note, 'Chưa đóng tiền sân');
+  await api.updatePlayerNote(pin, pid, 'a'.repeat(250));
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  assert.equal(session.players[pid].note.length, 200);
+  await api.updatePlayerNote(pin, pid, '   ');
+  session = JSON.parse(state.values.get(`local_session_${pin}`));
+  assert.ok(!('note' in session.players[pid]));
+  console.log('PASS FEAT-08 member note trims, caps at 200 and clears');
+}
+
+console.log('Session features check OK (8 cases)');
 

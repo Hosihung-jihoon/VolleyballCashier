@@ -400,6 +400,48 @@ export const addPlayerToSession = async (pin, playerName) => {
   return newPlayerId;
 };
 
+const scrubTeamSlots = (team, playerId) => {
+  let changed = false;
+  Object.entries(team?.slots || {}).forEach(([slotId, pids]) => {
+    if (!Array.isArray(pids) || !pids.includes(playerId)) return;
+    changed = true;
+    const rest = pids.filter(pid => pid !== playerId);
+    if (rest.length) team.slots[slotId] = rest;
+    else delete team.slots[slotId];
+  });
+  return changed;
+};
+
+// Xóa thành viên (chỉ khi buổi chơi chưa có set nào hoàn thành)
+export const deletePlayerFromSession = async (pin, playerId) => {
+  const session = await getSessionData(pin);
+  if (!session?.players?.[playerId]) return false;
+  const allSets = [...Object.values(session.sets || {}), ...Object.values(session.sideSets || {})];
+  if (session.meta?.status === 'finished' || allSets.some(s => s?.status === 'completed')) {
+    throw new Error('Không thể xóa: buổi chơi đã có set hoàn thành.');
+  }
+  delete session.players[playerId];
+  allSets.forEach(s => {
+    const teams = [...Object.values(s.teams || {}), s.teamA, s.teamB, s.teamC];
+    // ponytail: legacy teamX có thể cùng tham chiếu với teams[X]; scrub lặp lại vô hại
+    const changed = teams.map(t => scrubTeamSlots(t, playerId)).some(Boolean);
+    if (changed) s.potSeed = generatePotSeed();
+    if (s.playerBets) applyPlayerBetUpdate(s.playerBets, playerId, null);
+  });
+  await saveSessionData(pin, session);
+  return true;
+};
+
+// Ghi chú cố định cho thành viên (cả buổi chơi)
+export const updatePlayerNote = async (pin, playerId, note) => {
+  const session = await getSessionData(pin);
+  if (!session?.players?.[playerId]) return;
+  const clean = typeof note === 'string' ? note.trim().slice(0, 200) : '';
+  if (clean) session.players[playerId].note = clean;
+  else delete session.players[playerId].note;
+  await saveSessionData(pin, session);
+};
+
 // Đánh dấu đã thanh toán / Hoàn tác thanh toán
 export const togglePlayerSettled = async (pin, playerId, isSettled) => {
   const session = await getSessionData(pin);
